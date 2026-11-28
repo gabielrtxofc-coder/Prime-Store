@@ -36,7 +36,7 @@ o TOTP do perfil administrativo.
 - desativar/reativar unidade disponível, com motivo categorizado.
 
 **Produtos**
-- listar (com preço apenas para conferência e unidades disponíveis);
+- listar (nome, textos, situação e unidades disponíveis — **sem preço nem categoria**, que só o perfil administrativo recebe);
 - alterar: nome, resumo, descrição, instruções, condições, imagem, validade
   exibida, limite por pedido, destaque;
 - ativar/desativar na loja.
@@ -124,13 +124,13 @@ Revogar: `update public.operator_users set is_active = false where user_id = '<u
 
 ## Testes que comprovam
 
-- `tests/db/31_perfil_operacional.test.ts` (43): estrutura, RLS e grants;
+- `tests/db/31_perfil_operacional.test.ts` (46): estrutura, RLS e grants;
   sessão AAL1; operador ≠ admin (admin_* recusam em AAL1 e AAL2); listagens
   sem dados sensíveis; edição autorizada com auditoria; campos proibidos
   recusados; estoque. **Gravação só pelo servidor:** chamada direta de
   operador, anon, não-operador e claim forjada recusada; ciphertext e
   fingerprint adulterados recusados; duplicadas; importação.
-- `tests/db/32_perfil_operacional_http.test.ts` (30): a mesma matriz via HTTP
+- `tests/db/32_perfil_operacional_http.test.ts` (32): a mesma matriz via HTTP
   (`admin-api` → banco real), mais:
   - payload com ciphertext/fingerprint/ator recusado;
   - o gravado decifra com a chave do servidor;
@@ -138,7 +138,12 @@ Revogar: `update public.operator_users set is_active = false where user_id = '<u
   - **entrega real** de unidade cadastrada pelo operador.
 - `tests/db/33_provisionamento_operador.test.ts` (7): o script real em todos os
   cenários (novas, já provisionadas, inativa, UUID inexistente, repetição).
-- `src/pages/admin/operatorPanel.test.tsx` (18), `src/services/adminAuth.test.ts`
+- `src/pages/admin/operatorPanel.test.tsx` (19), `src/services/adminAuth.test.ts`
   (56) e `src/services/authRedirect.test.ts` (3): telas, ausência de chamadas
   administrativas, recuperação de senha completa (pedido, falhas, link
   válido/expirado/inválido, nova senha, entrada com a senha nova).
+- Respostas operacionais sem preço, categoria, custo, margem ou histórico de
+  preços: `ops_session`, `ops_list_products`, `ops_update_product`,
+  `ops_set_product_active`, `ops_stock_summary` e `ops_list_stock`, testadas no
+  banco e via HTTP (lista fechada de chaves). Edição de **todos** os 10 campos
+  permitidos testada no banco, via HTTP e na tela.

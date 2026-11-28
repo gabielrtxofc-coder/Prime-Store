@@ -17,7 +17,8 @@
   - provisionamento corrigido;
   - recuperação de senha sem "enviado" falso, com link expirado/inválido
     tratado e sessão encerrada após a troca.
-- Testes: `npm test` 258/258 · `test:db` 576/576.
+- Preço e categoria removidos das respostas operacionais (só no perfil administrativo).
+- Testes: `npm test` 259/259 · `test:db` 581/581.
 - Relatórios: [`auditoria/autenticacao-operacional/RELATORIO.md`](./auditoria/autenticacao-operacional/RELATORIO.md),
   [`auditoria/autenticacao-operacional/CORRECOES-PR17.md`](./auditoria/autenticacao-operacional/CORRECOES-PR17.md).
 - Nada publicado: sem merge, sem migração em produção, sem deploy.

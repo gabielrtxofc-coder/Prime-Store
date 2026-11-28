@@ -2,17 +2,17 @@
 
 ## Perfil operacional — e-mail + senha (estado atual)
 
-- `tests/db/31_perfil_operacional.test.ts` (**43**),
-  `tests/db/32_perfil_operacional_http.test.ts` (**30**) e
+- `tests/db/31_perfil_operacional.test.ts` (**46**),
+  `tests/db/32_perfil_operacional_http.test.ts` (**32**) e
   `tests/db/33_provisionamento_operador.test.ts` (**7**): banco real e HTTP,
   incluindo gravação de credenciais só pelo servidor, integridade
   criptográfica até a entrega e o script de provisionamento real.
-- `src/pages/admin/operatorPanel.test.tsx` (**18**), `src/services/adminAuth.test.ts`
+- `src/pages/admin/operatorPanel.test.tsx` (**19**), `src/services/adminAuth.test.ts`
   (**56**) e `src/services/authRedirect.test.ts` (**3**): recuperação de senha completa.
 - Ajustados: `08`/`28` (conjunto de `authenticated` passa a ser
   `admin_*` + `ops_*` + `is_admin` + `is_operator`) e `14` (23 objetos
   visíveis ao backend; 22 com RLS — entrou `operator_users`).
-- Totais (após as correções da auditoria): `npm test` **258/258** · `npm run test:db` **576/576** (43 arquivos)
+- Totais (após as correções da auditoria): `npm test` **259/259** · `npm run test:db` **581/581** (43 arquivos)
   · `tsc -b` 0 · `bundle:functions` 10/10 · `npm run build` ok.
 - Ver [`perfil-operacional.md`](./perfil-operacional.md).
 

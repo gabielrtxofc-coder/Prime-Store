@@ -101,6 +101,21 @@ valendo depois da troca de senha.
 | `src/pages/admin/operatorPanel.test.tsx` | jornada completa: nova senha → sessão encerrada → senha antiga recusada → senha nova entra sem TOTP; falha de envio sem "enviado"; link expirado/inválido |
 | `src/services/authRedirect.test.ts` | encaminhamento do retorno do link para `/admin` |
 
+## 4b. Ajuste final: preço e categoria fora do perfil operacional
+
+- `ops_list_products` e `ops_product_projection` não devolvem mais
+  `price_cents`, `category_id` nem `category_label`. Esses campos continuam
+  disponíveis só nas funções `admin_*`.
+- A tela "Produtos" do operador perdeu a coluna "Preço". O tipo `OpsProduct`
+  não tem mais esses campos, e o `tsc` confirma que nenhuma tela dependia
+  deles.
+- Testes:
+  - todas as respostas operacionais, no banco e via HTTP, verificadas contra
+    `price|categor|cost|margin|history` e contra uma lista fechada de chaves;
+  - o admin continua recebendo preço e categoria;
+  - os 10 campos permitidos são editáveis juntos e um a um (banco, HTTP e
+    tela), sem alterar preço, categoria, custo ou slug.
+
 ## 5. Limitações conhecidas (dependem de produção ou de dispositivo externo)
 
 - O envio real do e-mail e a abertura do link no celular não podem ser testados
