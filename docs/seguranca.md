@@ -91,7 +91,15 @@ allowlist (operator_users.is_active)  →  assert_operator()   (AAL1 basta)
 - Nenhuma saída contém credencial, fingerprint, custo, pedidos ou clientes.
 - `operator_users` sem políticas e sem grants: o cliente não se autopromove.
 - Operador nunca passa em `assert_admin()` (nem em AAL2).
-- Ver [`perfil-operacional.md`](./perfil-operacional.md).
+- Gravação de credenciais de estoque **só pelo servidor**:
+  - `srv_ops_add_stock_unit` / `srv_ops_import_stock_units` com EXECUTE apenas
+    para `service_role` e `assert_server_role()` por dentro;
+  - ator vindo da sessão validada e reconferido em `operator_users`;
+  - envelope e fingerprint validados no banco.
+
+  O navegador não envia ciphertext, fingerprint nem ator.
+- Ver [`perfil-operacional.md`](./perfil-operacional.md) e
+  [`auditoria/autenticacao-operacional/CORRECOES-PR17.md`](./auditoria/autenticacao-operacional/CORRECOES-PR17.md).
 
 ## Webhooks
 

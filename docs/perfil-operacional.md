@@ -69,6 +69,16 @@ mesma recusa com `403 field_not_allowed`.
 6. A chave de criptografia fica só no servidor (Edge Function); o navegador
    nunca recebe chave privilegiada.
 7. Revogar é imediato: `is_active = false` derruba a próxima chamada.
+8. **Gravação de credenciais só pelo servidor.** Cadastrar e importar unidades
+   usam `srv_ops_add_stock_unit` / `srv_ops_import_stock_units`:
+   - EXECUTE só para `service_role`, com `assert_server_role()` por dentro;
+   - ator (`p_actor`) vindo da sessão validada no Auth e reconferido em
+     `operator_users`;
+   - envelope AES-GCM e fingerprint validados.
+
+   A Edge Function recusa ciphertext, fingerprint ou ator enviados pelo
+   navegador, cifra, confere a decifragem e só então grava. Detalhes em
+   `docs/auditoria/autenticacao-operacional/CORRECOES-PR17.md`.
 
 ## Fluxo no painel (`/admin`)
 
@@ -87,11 +97,18 @@ Falha de rede na verificação de permissões continua trancando tudo
 
 ## Recuperação de senha
 
-"Esqueci minha senha" envia o link do Supabase Auth (redirect para `/admin`).
-Ao abrir o link, o painel mostra **somente** a tela "Definir nova senha"
-(mínimo de 8 caracteres, confirmação). Ela usa `auth.updateUser` com a sessão do
-próprio link — nada de chave privilegiada, PIN ou fator extra. Depois, basta
-e-mail + senha.
+"Esqueci minha senha" envia o link do Supabase Auth, com redirect para `/admin`.
+
+- "Se a conta existir, enviamos…" só aparece quando o Supabase aceita o pedido.
+  A resposta é igual com ou sem conta, então não há enumeração.
+- Rede, serviço fora, limite de envio ou e-mail inválido mostram erro claro e
+  "Nenhum e-mail foi enviado".
+- Link expirado ou inválido: a tela de entrada explica e oferece um novo link.
+- Link válido: o painel mostra **somente** "Definir nova senha" (mínimo de 8
+  caracteres, com confirmação). Usa `auth.updateUser` com a sessão do próprio
+  link, sem chave privilegiada, PIN ou fator extra.
+- Depois de salvar, a sessão do link é encerrada e a pessoa entra com e-mail e
+  a senha nova, sem TOTP no perfil operacional.
 
 ## Provisionamento
 
@@ -100,23 +117,28 @@ existentes (sem criar, apagar ou alterar contas e sem tocar em TOTP ou em
 `admin_users`):
 
 ```
-scripts/provision-operator.sql   (idempotente; ON CONFLICT DO NOTHING)
+scripts/provision-operator.sql   (idempotente; reativa inativos; erro se UUID não existir)
 ```
 
 Revogar: `update public.operator_users set is_active = false where user_id = '<uuid>';`
 
 ## Testes que comprovam
 
-- `tests/db/31_perfil_operacional.test.ts` (33): estrutura/RLS/grants; sessão
-  AAL1; operador ≠ admin (admin_* recusam em AAL1 e AAL2); admin em AAL1 segue
-  bloqueado (`mfa_required`); listagens sem dados sensíveis; edição autorizada +
-  auditoria; 6 campos proibidos recusados; estoque (cadastrar, duplicada,
-  fingerprint inválida, desativar/reativar, motivo obrigatório, reservada
-  intocável, importação); não-operador recusado; sem autopromoção.
-- `tests/db/32_perfil_operacional_http.test.ts` (24): a mesma matriz via HTTP
-  (`admin-api` → banco real), incluindo 10 ações administrativas recusadas
-  com 403 e o controle positivo do admin em AAL2.
-- `src/pages/admin/operatorPanel.test.tsx` (12) e
-  `src/services/adminAuth.test.ts` (+7): telas, ausência de chamadas
-  administrativas, ausência de credencial/fingerprint/custo, envio só de campos
-  operacionais, recuperação de senha.
+- `tests/db/31_perfil_operacional.test.ts` (43): estrutura, RLS e grants;
+  sessão AAL1; operador ≠ admin (admin_* recusam em AAL1 e AAL2); listagens
+  sem dados sensíveis; edição autorizada com auditoria; campos proibidos
+  recusados; estoque. **Gravação só pelo servidor:** chamada direta de
+  operador, anon, não-operador e claim forjada recusada; ciphertext e
+  fingerprint adulterados recusados; duplicadas; importação.
+- `tests/db/32_perfil_operacional_http.test.ts` (30): a mesma matriz via HTTP
+  (`admin-api` → banco real), mais:
+  - payload com ciphertext/fingerprint/ator recusado;
+  - o gravado decifra com a chave do servidor;
+  - CSV legítimo;
+  - **entrega real** de unidade cadastrada pelo operador.
+- `tests/db/33_provisionamento_operador.test.ts` (7): o script real em todos os
+  cenários (novas, já provisionadas, inativa, UUID inexistente, repetição).
+- `src/pages/admin/operatorPanel.test.tsx` (18), `src/services/adminAuth.test.ts`
+  (56) e `src/services/authRedirect.test.ts` (3): telas, ausência de chamadas
+  administrativas, recuperação de senha completa (pedido, falhas, link
+  válido/expirado/inválido, nova senha, entrada com a senha nova).

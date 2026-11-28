@@ -111,3 +111,16 @@ O e2e (Chromium) roda no CI.
   portão TOTP (ou descartar e recadastrar).
 - O e-mail de recuperação usa o mailer padrão do Supabase, limitado a 2 por
   hora. Para uso frequente, configure um SMTP próprio.
+
+## 8. Correções após a auditoria independente
+
+A auditoria reprovou a primeira versão da PR #17 por quatro pontos:
+
+1. Gravação de estoque chamável pelo navegador.
+2. Provisionamento que não reativava contas nem falhava em UUID inexistente.
+3. Recuperação de senha que dizia "enviado" em falha e não tratava link
+   expirado ou inválido.
+4. Sessão mantida após a troca de senha.
+
+Todos foram corrigidos e testados. Ver
+[`CORRECOES-PR17.md`](./CORRECOES-PR17.md).

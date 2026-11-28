@@ -9,9 +9,18 @@
   `20261128120000_0048_perfil_operacional.sql`, ações `ops.*` na `admin-api`,
   painel "Operação diária" (Estoque, Produtos), tela de nova senha.
 - Admin completo inalterado (allowlist + AAL2). Contas existentes preservadas.
-- Provisionamento: `scripts/provision-operator.sql` (idempotente).
-- Testes: `npm test` 237/237 · `test:db` 553/553.
-- Relatório: [`auditoria/autenticacao-operacional/RELATORIO.md`](./auditoria/autenticacao-operacional/RELATORIO.md).
+- Provisionamento: `scripts/provision-operator.sql` (idempotente; reativa
+  inativos; erro explícito se UUID não existir).
+- Correções da auditoria da PR #17 (2026-11-28):
+  - gravação de credenciais só pelo servidor (`srv_ops_*`, `service_role` +
+    ator validado);
+  - provisionamento corrigido;
+  - recuperação de senha sem "enviado" falso, com link expirado/inválido
+    tratado e sessão encerrada após a troca.
+- Testes: `npm test` 258/258 · `test:db` 576/576.
+- Relatórios: [`auditoria/autenticacao-operacional/RELATORIO.md`](./auditoria/autenticacao-operacional/RELATORIO.md),
+  [`auditoria/autenticacao-operacional/CORRECOES-PR17.md`](./auditoria/autenticacao-operacional/CORRECOES-PR17.md).
+- Nada publicado: sem merge, sem migração em produção, sem deploy.
 
 ## Missão 08 (reconciliação Supabase) — migrações aplicadas; funções/smoke BLOQUEADOS
 
