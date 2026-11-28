@@ -146,7 +146,7 @@ export async function handleAdminApi(request: Request, deps: Deps): Promise<Resp
 
     // Perfil operacional: módulo separado, só alcança funções ops_*.
     if (isOpsAction(action)) {
-      return await handleOpsAction(action, payload, rpc, deps);
+      return await handleOpsAction(action, payload, rpc, deps, user);
     }
 
     switch (action) {
@@ -540,6 +540,12 @@ export async function handleAdminApi(request: Request, deps: Deps): Promise<Resp
       }
       if (dbError.code === '23514') {
         return json({ error: 'invalid_payload', message: 'Valor fora do permitido para este campo.' }, { status: 422 });
+      }
+      if (dbMessage.includes('server_only')) {
+        return json({ error: 'forbidden', message: 'Operação restrita ao servidor.' }, { status: 403 });
+      }
+      if (dbMessage.includes('invalid_ciphertext') || dbMessage.includes('invalid_fingerprint')) {
+        return json({ error: 'invalid_payload', message: 'Credencial inválida. Nada foi gravado.' }, { status: 422 });
       }
       if (dbMessage.includes('stock_unit_not_toggleable')) {
         return json(

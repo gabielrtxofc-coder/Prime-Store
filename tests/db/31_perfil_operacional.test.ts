@@ -1,8 +1,13 @@
 import { randomBytes } from 'node:crypto';
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
-  fakeCiphertextB64,
-  hmacHex,
+  credentialFingerprint,
+  encryptText,
+  loadSecretMaterial,
+  toBase64,
+  type SecretMaterial,
+} from '../../supabase/functions/_shared/crypto';
+import {
   resetDatabase,
   runAs,
   runSql,
@@ -42,6 +47,37 @@ async function seedOperator(active = true): Promise<string> {
 
 function asUser(userId: string, aal: 'aal1' | 'aal2' = 'aal1') {
   return { role: 'authenticated', claims: { sub: userId, role: 'authenticated', aal } } as const;
+}
+
+/** Exatamente o que o PostgREST faz com a service role da Edge Function. */
+const AS_SERVER = { role: 'service_role', claims: { role: 'service_role' } } as const;
+
+let material: SecretMaterial;
+
+/** Envelope real (AES-256-GCM, mesmo formato da Edge Function). */
+async function sealed(email: string, password: string) {
+  return {
+    emailEnc: toBase64(await encryptText(material.encryptionKey, email)),
+    passwordEnc: toBase64(await encryptText(material.encryptionKey, password)),
+    fingerprint: await credentialFingerprint(material, email, password),
+  };
+}
+
+/** Bytes aleatórios SEM envelope válido (1º byte = 0, nunca a versão 1). */
+function garbageB64(): string {
+  const bytes = randomBytes(48);
+  bytes[0] = 0;
+  return bytes.toString('base64');
+}
+
+async function serverAdd(actor: string | null, productId: string, email: string, password: string, notes = '') {
+  const c = await sealed(email, password);
+  const rows = await runAs<{ r: { id: string; status: string } }>(
+    `select public.srv_ops_add_stock_unit($1, $2, $3, $4, $5, $6) as r`,
+    [actor, productId, c.emailEnc, c.passwordEnc, c.fingerprint, notes],
+    AS_SERVER,
+  );
+  return rows[0].r;
 }
 
 async function opsCall<T = unknown>(userId: string, sql: string, values: unknown[] = [], aal: 'aal1' | 'aal2' = 'aal1') {
@@ -85,6 +121,7 @@ function expectNoSensitiveKeys(value: unknown) {
 
 beforeAll(async () => {
   await resetDatabase();
+  material = await loadSecretMaterial(toBase64(randomBytes(32)));
 });
 
 describe('perfil operacional — estrutura e isolamento', () => {
@@ -118,8 +155,17 @@ describe('perfil operacional — estrutura e isolamento', () => {
     for (const row of rows) expect(row.allowed, row.proname).toBe(false);
   });
 
-  it('funções internas (assert/log/projeção) não são executáveis pelo cliente', async () => {
-    for (const fn of ['assert_operator', 'log_operator_action', 'ops_product_projection']) {
+  it('funções internas (assert/log/projeção/servidor) não são executáveis pelo cliente', async () => {
+    for (const fn of [
+      'assert_operator',
+      'assert_operator_actor',
+      'assert_server_role',
+      'stock_envelope_valid',
+      'log_operator_action',
+      'ops_product_projection',
+      'srv_ops_add_stock_unit',
+      'srv_ops_import_stock_units',
+    ]) {
       const allowed = await sqlValue<boolean>(
         `select bool_or(has_function_privilege('authenticated', p.oid, 'execute'))
            from pg_proc p join pg_namespace n on n.oid = p.pronamespace
@@ -136,7 +182,8 @@ describe('perfil operacional — estrutura e isolamento', () => {
          from pg_proc p join pg_namespace n on n.oid = p.pronamespace
         where n.nspname = 'public' and p.proname like 'ops\\_%' and p.proname <> 'ops_product_projection'`,
     );
-    expect(rows.length).toBe(9);
+    // 7 funções do navegador. As de gravação de credencial são srv_ops_*.
+    expect(rows.length).toBe(7);
     for (const row of rows) {
       expect(row.src, row.proname).toContain('assert_operator()');
       expect(row.secdef, row.proname).toBe(true);
@@ -367,24 +414,15 @@ describe('perfil operacional — estoque', () => {
     expectNoSensitiveKeys(list);
   });
 
-  it('adiciona unidade de estoque em AAL1 (dados já cifrados pelo servidor)', async () => {
-    const result = await opsCall<{ id: string; status: string }>(
-      operator,
-      `select public.ops_add_stock_unit($1, $2, $3, $4, $5) as r`,
-      [
-        productId,
-        fakeCiphertextB64('nova@exemplo.com'),
-        fakeCiphertextB64('senha-nova'),
-        hmacHex('test-fingerprint-key', 'nova@exemplo.com:senha-nova'),
-        'lote do dia',
-      ],
-    );
+  it('servidor grava unidade em nome do operador (ator validado) e audita', async () => {
+    const result = await serverAdd(operator, productId, 'nova@exemplo.com', 'senha-nova', 'lote do dia');
     expect(result.status).toBe('available');
-    const available = await sqlValue<number>(
-      `select count(*)::int from public.stock_units where product_id = $1 and status = 'available'`,
-      [productId],
+    const stored = await runSql<{ created_by: string; fp: string }>(
+      `select created_by::text, credential_fingerprint as fp from public.stock_units where id = $1`,
+      [result.id],
     );
-    expect(available).toBe(3);
+    expect(stored[0].created_by).toBe(operator);
+    expect(stored[0].fp).toBe(await credentialFingerprint(material, 'nova@exemplo.com', 'senha-nova'));
     const audit = await sqlValue<number>(
       `select count(*)::int from public.admin_audit_log
         where actor_user_id = $1 and action = 'stock_unit_added' and metadata->>'profile' = 'operational'`,
@@ -393,26 +431,225 @@ describe('perfil operacional — estoque', () => {
     expect(audit).toBe(1);
   });
 
-  it('credencial duplicada é recusada', async () => {
-    const fingerprint = hmacHex('test-fingerprint-key', 'dup@exemplo.com:x');
-    const call = () =>
-      runAs(
-        `select public.ops_add_stock_unit($1, $2, $3, $4, '')`,
-        [productId, fakeCiphertextB64('dup@exemplo.com'), fakeCiphertextB64('x'), fingerprint],
-        asUser(operator),
-      );
-    await call();
-    await expect(call()).rejects.toThrow(/duplicate|unique/);
+  it('credencial duplicada é recusada (duplicate_credential), sem segunda linha', async () => {
+    await serverAdd(operator, productId, 'dup@exemplo.com', 'x-123456');
+    await expect(serverAdd(operator, productId, 'DUP@exemplo.com ', 'x-123456')).rejects.toThrow(/duplicate_credential/);
+    const count = await sqlValue<number>(`select count(*)::int from public.stock_units where product_id = $1`, [productId]);
+    expect(count).toBe(3);
+  });
+});
+
+describe('gravação de credenciais — somente servidor (achado crítico da auditoria)', () => {
+  let operator: string;
+  let productId: string;
+
+  beforeEach(async () => {
+    operator = await seedOperator();
+    productId = (await seedProduct()).productId;
   });
 
-  it('fingerprint fora do formato é recusada', async () => {
+  async function unitCount() {
+    return sqlValue<number>(`select count(*)::int from public.stock_units where product_id = $1`, [productId]);
+  }
+
+  it('não existe mais função ops_* do navegador que grave credenciais', async () => {
+    const names = (
+      await runSql<{ proname: string }>(
+        `select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public'`,
+      )
+    ).map((row) => row.proname);
+    expect(names).not.toContain('ops_add_stock_unit');
+    expect(names).not.toContain('ops_import_stock_units');
+    expect(names).toContain('srv_ops_add_stock_unit');
+    expect(names).toContain('srv_ops_import_stock_units');
+  });
+
+  it('srv_ops_* só são executáveis por service_role e checam papel + allowlist por dentro', async () => {
+    const rows = await runSql<{ proname: string; src: string; auth: boolean; anon: boolean; pub: boolean; srv: boolean }>(
+      `select p.proname, p.prosrc as src,
+              has_function_privilege('authenticated', p.oid, 'execute') as auth,
+              has_function_privilege('anon', p.oid, 'execute') as anon,
+              exists (select 1 from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+                       where a.grantee = 0 and a.privilege_type = 'EXECUTE') as pub,
+              has_function_privilege('service_role', p.oid, 'execute') as srv
+         from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+        where n.nspname = 'public' and p.proname like 'srv\\_ops\\_%'`,
+    );
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row, row.proname).toMatchObject({ auth: false, anon: false, pub: false, srv: true });
+      expect(row.src.indexOf('assert_server_role()'), row.proname).toBeGreaterThan(-1);
+      expect(row.src, row.proname).toContain('assert_operator_actor(p_actor)');
+      expect(row.src, row.proname).toContain('stock_envelope_valid');
+    }
+  });
+
+  it('operador chamando a RPC diretamente (JWT do navegador): RECUSADO', async () => {
+    const c = await sealed('direto@exemplo.com', 'senha-direta');
     await expect(
       runAs(
-        `select public.ops_add_stock_unit($1, $2, $3, 'abc', '')`,
-        [productId, fakeCiphertextB64('a@b.com'), fakeCiphertextB64('x')],
+        `select public.srv_ops_add_stock_unit($1, $2, $3, $4, $5, '')`,
+        [operator, productId, c.emailEnc, c.passwordEnc, c.fingerprint],
         asUser(operator),
       ),
-    ).rejects.toThrow(/invalid_fingerprint/);
+    ).rejects.toThrow(/permission denied/);
+    await expect(
+      runAs(
+        `select public.srv_ops_import_stock_units($1, $2, $3::jsonb, '[]'::jsonb, 'x.csv')`,
+        [operator, productId, JSON.stringify([{ row_number: 2, email_enc: c.emailEnc, password_enc: c.passwordEnc, fingerprint: c.fingerprint }])],
+        asUser(operator),
+      ),
+    ).rejects.toThrow(/permission denied/);
+    expect(await unitCount()).toBe(0);
+  });
+
+  it('operador forjando claim role=service_role no papel authenticated: RECUSADO', async () => {
+    const c = await sealed('forjado@exemplo.com', 'senha-forjada');
+    await expect(
+      runAs(
+        `select public.srv_ops_add_stock_unit($1, $2, $3, $4, $5, '')`,
+        [operator, productId, c.emailEnc, c.passwordEnc, c.fingerprint],
+        { role: 'authenticated', claims: { sub: operator, role: 'service_role' } },
+      ),
+    ).rejects.toThrow(/permission denied/);
+    expect(await unitCount()).toBe(0);
+  });
+
+  it('usuário não autenticado (anon): RECUSADO', async () => {
+    const c = await sealed('anon@exemplo.com', 'senha-anon');
+    await expect(
+      runAs(
+        `select public.srv_ops_add_stock_unit($1, $2, $3, $4, $5, '')`,
+        [operator, productId, c.emailEnc, c.passwordEnc, c.fingerprint],
+        { role: 'anon', claims: { role: 'anon' } },
+      ),
+    ).rejects.toThrow(/permission denied/);
+    expect(await unitCount()).toBe(0);
+  });
+
+  it('autenticado que não é operador: RECUSADO (direto e via servidor)', async () => {
+    const stranger = await seedUser('estranho');
+    const c = await sealed('estranho@exemplo.com', 'senha-estranha');
+    await expect(
+      runAs(
+        `select public.srv_ops_add_stock_unit($1, $2, $3, $4, $5, '')`,
+        [stranger, productId, c.emailEnc, c.passwordEnc, c.fingerprint],
+        asUser(stranger),
+      ),
+    ).rejects.toThrow(/permission denied/);
+    // Mesmo pela service role, o banco reconfere a allowlist do ator.
+    await expect(serverAdd(stranger, productId, 'estranho@exemplo.com', 'senha-estranha')).rejects.toThrow(/not_operator/);
+    expect(await unitCount()).toBe(0);
+  });
+
+  it('servidor sem ator, ou com operador desativado: RECUSADO', async () => {
+    await expect(serverAdd(null, productId, 'semator@exemplo.com', 'senha-1')).rejects.toThrow(/not_authenticated/);
+    const inactive = await seedOperator(false);
+    await expect(serverAdd(inactive, productId, 'inativo@exemplo.com', 'senha-1')).rejects.toThrow(/not_operator/);
+    expect(await unitCount()).toBe(0);
+  });
+
+  it('segunda barreira: mesmo com EXECUTE (superusuário), sem papel de serviço no JWT => server_only', async () => {
+    const c = await sealed('barreira@exemplo.com', 'senha-barreira');
+    await expect(
+      runAs(
+        `select public.srv_ops_add_stock_unit($1, $2, $3, $4, $5, '')`,
+        [operator, productId, c.emailEnc, c.passwordEnc, c.fingerprint],
+        { claims: { sub: operator, role: 'authenticated' } },
+      ),
+    ).rejects.toThrow(/server_only/);
+    expect(await unitCount()).toBe(0);
+  });
+
+  it('ciphertext adulterado (fora do envelope AES-GCM v1): RECUSADO', async () => {
+    const c = await sealed('cifra@exemplo.com', 'senha-cifra');
+    const raw = Buffer.from(c.emailEnc, 'base64');
+    const wrongVersion = Buffer.from(raw);
+    wrongVersion[0] = 2;
+    const cases = [
+      wrongVersion.toString('base64'), // versão de envelope desconhecida
+      raw.subarray(0, 20).toString('base64'), // truncado
+      garbageB64(), // bytes aleatórios sem envelope (1º byte != 1)
+      'isto não é base64 !!!', // nem base64
+      '', // vazio
+    ];
+    for (const emailEnc of cases) {
+      await expect(
+        runAs(
+          `select public.srv_ops_add_stock_unit($1, $2, $3, $4, $5, '')`,
+          [operator, productId, emailEnc, c.passwordEnc, c.fingerprint],
+          AS_SERVER,
+        ),
+        emailEnc.slice(0, 16),
+      ).rejects.toThrow(/invalid_ciphertext/);
+    }
+    expect(await unitCount()).toBe(0);
+  });
+
+  it('fingerprint adulterado (fora do formato HMAC-SHA256 hex): RECUSADO', async () => {
+    const c = await sealed('fp@exemplo.com', 'senha-fp');
+    for (const fingerprint of ['abc', c.fingerprint.toUpperCase(), `${c.fingerprint}00`, 'g'.repeat(64), '']) {
+      await expect(
+        runAs(
+          `select public.srv_ops_add_stock_unit($1, $2, $3, $4, $5, '')`,
+          [operator, productId, c.emailEnc, c.passwordEnc, fingerprint],
+          AS_SERVER,
+        ),
+      ).rejects.toThrow(/invalid_fingerprint/);
+    }
+    expect(await unitCount()).toBe(0);
+  });
+
+  it('importação pelo servidor: válidas gravadas, duplicadas e envelopes inválidos reportados', async () => {
+    const rows = [];
+    for (const [index, n] of [1, 2, 2].entries()) {
+      const c = await sealed(`lote${n}@exemplo.com`, `s${n}-senha`);
+      rows.push({ row_number: index + 2, email_enc: c.emailEnc, password_enc: c.passwordEnc, fingerprint: c.fingerprint, notes: '' });
+    }
+    const bad = await sealed('ruim@exemplo.com', 'senha-ruim');
+    rows.push({ row_number: 5, email_enc: garbageB64(), password_enc: bad.passwordEnc, fingerprint: bad.fingerprint, notes: '' });
+    const result = await runAs<{ r: { imported: number; duplicates: number; invalid: number; failures: Array<{ row_number: number; reason: string }> } }>(
+      `select public.srv_ops_import_stock_units($1, $2, $3::jsonb, $4::jsonb, 'lote.csv') as r`,
+      [operator, productId, JSON.stringify(rows), JSON.stringify([{ row_number: 9, reason: 'invalid_email' }])],
+      AS_SERVER,
+    );
+    const report = result[0].r;
+    expect(report).toMatchObject({ imported: 2, duplicates: 1, invalid: 2 });
+    expect(report.failures.map((f) => f.row_number).sort()).toEqual([4, 5, 9]);
+    expectNoSensitiveKeys(report);
+    expect(await unitCount()).toBe(2);
+    const createdBy = await runSql<{ created_by: string }>(
+      `select distinct created_by::text from public.stock_units where product_id = $1`,
+      [productId],
+    );
+    expect(createdBy).toEqual([{ created_by: operator }]);
+  });
+
+  it('importação: não-operador recusado pelo servidor e nada é gravado (nem lote)', async () => {
+    const stranger = await seedUser('estranho');
+    const c = await sealed('l@exemplo.com', 'senha-l');
+    await expect(
+      runAs(
+        `select public.srv_ops_import_stock_units($1, $2, $3::jsonb, '[]'::jsonb, 'x.csv')`,
+        [stranger, productId, JSON.stringify([{ row_number: 2, email_enc: c.emailEnc, password_enc: c.passwordEnc, fingerprint: c.fingerprint }])],
+        AS_SERVER,
+      ),
+    ).rejects.toThrow(/not_operator/);
+    expect(await unitCount()).toBe(0);
+    expect(await sqlValue<number>(`select count(*)::int from public.import_batches where product_id = $1`, [productId])).toBe(0);
+  });
+});
+
+describe('perfil operacional — estoque (status)', () => {
+  let operator: string;
+  let productId: string;
+  let unitId: string;
+
+  beforeEach(async () => {
+    operator = await seedOperator();
+    const seed = await seedProduct({ stockUnits: 2 });
+    productId = seed.productId;
+    unitId = seed.units[0];
   });
 
   it('desativa e reativa unidade com motivo categorizado', async () => {
@@ -448,26 +685,6 @@ describe('perfil operacional — estoque', () => {
         asUser(operator),
       ),
     ).rejects.toThrow(/stock_unit_not_toggleable/);
-  });
-
-  it('importação em lote grava unidades válidas e reporta duplicadas', async () => {
-    const fp = (n: number) => hmacHex('test-fingerprint-key', `lote${n}@exemplo.com:s${n}`);
-    const rows = [1, 2, 2].map((n, index) => ({
-      row_number: index + 2,
-      email_enc: fakeCiphertextB64(`lote${n}@exemplo.com`),
-      password_enc: fakeCiphertextB64(`s${n}`),
-      fingerprint: fp(n),
-      notes: '',
-    }));
-    const report = await opsCall<{ imported: number; duplicates: number; invalid: number }>(
-      operator,
-      `select public.ops_import_stock_units($1, $2::jsonb, $3::jsonb, 'lote.csv') as r`,
-      [productId, JSON.stringify(rows), JSON.stringify([{ row_number: 9, reason: 'invalid_email' }])],
-    );
-    expect(report.imported).toBe(2);
-    expect(report.duplicates).toBe(1);
-    expect(report.invalid).toBe(1);
-    expectNoSensitiveKeys(report);
   });
 
   it('não existe função operacional que revele ou edite credenciais', async () => {

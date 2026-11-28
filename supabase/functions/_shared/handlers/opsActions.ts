@@ -1,4 +1,11 @@
-import { credentialFingerprint, encryptText, loadSecretMaterial, toBase64 } from '../crypto.ts';
+import {
+  credentialFingerprint,
+  decryptText,
+  encryptText,
+  loadSecretMaterial,
+  toBase64,
+  type SecretMaterial,
+} from '../crypto.ts';
 import { MAX_IMPORT_ROWS, extractStockRows, maskEmail, maskSecret, parseCsv, validateStockRows } from '../csv.ts';
 import type { Deps } from '../deps.ts';
 import { ApiError, json } from '../http.ts';
@@ -12,6 +19,13 @@ import { boundedInt, optionalString, requireEmail, requireString, requireUuid } 
  * TOTP) e só alcança as funções `ops_*` do banco. Cada uma começa por
  * `assert_operator()`; a lista de ações abaixo é só a porta de entrada — a
  * autorização continua decidida no PostgreSQL, com o JWT do próprio usuário.
+ *
+ * GRAVAÇÃO DE CREDENCIAIS (correção da auditoria da PR #17): cadastrar e
+ * importar unidades chamam `srv_ops_*`, executáveis SOMENTE pela service role.
+ * O navegador nunca envia ciphertext nem fingerprint (campos extras são
+ * recusados); a cifragem, a conferência da decifragem e o HMAC acontecem aqui;
+ * o ator é o usuário da sessão validada no Auth (`user.id`), confirmado como
+ * operador ativo pelo próprio banco antes e durante a gravação.
  *
  * O que NÃO existe aqui (de propósito): revelar credenciais, pedidos,
  * pagamentos, reembolsos, entregas, indicadores, auditoria, criação de
@@ -54,6 +68,56 @@ async function requireMaterial(deps: Deps) {
   return loadSecretMaterial(masterKey);
 }
 
+/** Cliente com a service role — único caminho para as funções `srv_ops_*`. */
+function requireServiceRpc(deps: Deps): RpcFn {
+  if (!deps.serviceRpc) {
+    throw new ApiError(503, 'not_configured', 'Servidor sem acesso privilegiado configurado.');
+  }
+  return deps.serviceRpc;
+}
+
+/**
+ * Lista fechada de campos por ação de escrita de estoque. Qualquer outro campo
+ * (ex.: `email_enc`, `fingerprint`, `actor`, `userId`) é recusado: o navegador
+ * não escolhe ciphertext, fingerprint nem identidade.
+ */
+const WRITE_FIELDS: Record<string, readonly string[]> = {
+  'ops.stock.add': ['productId', 'email', 'password', 'notes'],
+  'ops.stock.import.preview': ['productId', 'csv', 'fileName'],
+  'ops.stock.import.commit': ['productId', 'csv', 'fileName'],
+};
+
+function rejectUnexpectedFields(action: string, payload: Record<string, unknown>): void {
+  const allowed = WRITE_FIELDS[action];
+  if (!allowed) return;
+  const unexpected = Object.keys(payload).filter((key) => !allowed.includes(key)).sort();
+  if (unexpected.length > 0) {
+    throw new ApiError(422, 'unexpected_field', `Campo não aceito: ${unexpected.join(', ')}.`);
+  }
+}
+
+/**
+ * Cifra e CONFERE: decifra o envelope recém-produzido e compara com o texto
+ * original antes de gravar. Garante que o que vai para o banco é exatamente o
+ * que a entrega conseguirá decifrar.
+ */
+async function sealCredential(material: SecretMaterial, email: string, password: string) {
+  const emailEnc = await encryptText(material.encryptionKey, email);
+  const passwordEnc = await encryptText(material.encryptionKey, password);
+  const [emailBack, passwordBack] = await Promise.all([
+    decryptText(material.encryptionKey, emailEnc),
+    decryptText(material.encryptionKey, passwordEnc),
+  ]);
+  if (emailBack !== email || passwordBack !== password) {
+    throw new ApiError(500, 'crypto_integrity', 'Falha na verificação da cifragem. Nada foi gravado.');
+  }
+  return {
+    emailEncB64: toBase64(emailEnc),
+    passwordEncB64: toBase64(passwordEnc),
+    fingerprint: await credentialFingerprint(material, email, password),
+  };
+}
+
 export function isOpsAction(action: string): boolean {
   return action.startsWith('ops.');
 }
@@ -63,10 +127,18 @@ export async function handleOpsAction(
   payload: Record<string, unknown>,
   rpc: RpcFn,
   deps: Deps,
+  user: { id: string },
 ): Promise<Response> {
-  // Barreira de entrada: só segue quem é operador ativo (o banco decide).
-  // Também evita que um JWT qualquer faça o servidor cifrar/processar CSV.
+  // Barreira de entrada: só segue quem é operador ativo (o banco decide, com o
+  // JWT do próprio usuário). Também evita que um JWT qualquer faça o servidor
+  // cifrar/processar CSV.
   const session = await rpc<{ user_id: string; display_name: string; profile: string }>('ops_session');
+  // A sessão do banco (JWT) e a do Auth precisam ser a MESMA pessoa: o ator das
+  // gravações privilegiadas é sempre o usuário validado, nunca o do corpo.
+  if (!session || session.user_id !== user.id) {
+    throw new ApiError(403, 'forbidden', 'Sessão operacional inconsistente.');
+  }
+  rejectUnexpectedFields(action, payload);
 
   switch (action) {
     case 'ops.session':
@@ -147,13 +219,16 @@ export async function handleOpsAction(
       const email = requireEmail(payload.email, 'email');
       const password = requireString(payload.password, 'password', { max: 200 });
       const notes = optionalString(payload.notes, 'notes', { max: 500 }) ?? '';
+      const serviceRpc = requireServiceRpc(deps);
       const material = await requireMaterial(deps);
+      const sealed = await sealCredential(material, email, password);
 
-      const unit = await rpc('ops_add_stock_unit', {
+      const unit = await serviceRpc('srv_ops_add_stock_unit', {
+        p_actor: user.id,
         p_product_id: productId,
-        p_email_enc_b64: toBase64(await encryptText(material.encryptionKey, email)),
-        p_password_enc_b64: toBase64(await encryptText(material.encryptionKey, password)),
-        p_fingerprint: await credentialFingerprint(material, email, password),
+        p_email_enc_b64: sealed.emailEncB64,
+        p_password_enc_b64: sealed.passwordEncB64,
+        p_fingerprint: sealed.fingerprint,
         p_notes: notes,
       });
       return json({ unit }, { status: 201 });
@@ -232,18 +307,21 @@ export async function handleOpsAction(
         throw new ApiError(422, 'empty_file', 'O arquivo não possui linhas.');
       }
 
+      const serviceRpc = requireServiceRpc(deps);
       const rowsToImport = [];
       for (const row of validated.valid) {
+        const sealed = await sealCredential(material, row.email, row.password);
         rowsToImport.push({
           row_number: row.rowNumber,
-          email_enc: toBase64(await encryptText(material.encryptionKey, row.email)),
-          password_enc: toBase64(await encryptText(material.encryptionKey, row.password)),
-          fingerprint: await credentialFingerprint(material, row.email, row.password),
+          email_enc: sealed.emailEncB64,
+          password_enc: sealed.passwordEncB64,
+          fingerprint: sealed.fingerprint,
           notes: row.notes,
         });
       }
 
-      const report = await rpc('ops_import_stock_units', {
+      const report = await serviceRpc('srv_ops_import_stock_units', {
+        p_actor: user.id,
         p_product_id: productId,
         p_rows: rowsToImport,
         p_rejected: validated.rejected.map((row) => ({ row_number: row.rowNumber, reason: row.reason })),

@@ -41,6 +41,22 @@
 --     rebaixada por esta migração;
 --   * nenhuma linha de dados existente é alterada.
 --
+-- GRAVAÇÃO DE CREDENCIAIS (correção da auditoria da PR #17)
+-- --------------------------------------------------------
+-- Cadastrar e importar unidades NÃO são funções do navegador. Elas recebem
+-- ciphertext e fingerprint, que só podem ser produzidos pelo servidor (a chave
+-- nunca sai da Edge Function). Por isso:
+--   * `srv_ops_add_stock_unit` e `srv_ops_import_stock_units` só podem ser
+--     executadas por `service_role` (GRANT) E verificam, por dentro, que a
+--     chamada veio com o papel de serviço (`assert_server_role`) — duas
+--     barreiras independentes;
+--   * o operador é identificado por `p_actor`, que a Edge Function obtém da
+--     sessão validada no Auth (nunca do corpo da requisição), e o banco
+--     confere de novo a allowlist operacional (`assert_operator_actor`);
+--   * o envelope do ciphertext e o formato do fingerprint são validados.
+-- Não existe nenhuma função `ops_*` executável pelo cliente que grave
+-- credenciais.
+--
 -- Provisionamento: a migração NÃO insere ninguém em `operator_users` (nunca
 -- versionamos UUID real). O passo é operacional: `scripts/provision-operator.sql`.
 -- ============================================================================
@@ -125,8 +141,11 @@ end;
 $$;
 
 -- Auditoria do perfil operacional: mesma trilha administrativa, com o rótulo
--- do operador e `profile = operational` no metadado. Interna (sem EXECUTE).
+-- do operador e `profile = operational` no metadado. O ator é sempre passado
+-- explicitamente (valor já validado por assert_operator/assert_operator_actor),
+-- pois nas chamadas do servidor `auth.uid()` é nulo. Interna (sem EXECUTE).
 create or replace function public.log_operator_action(
+  p_actor uuid,
   p_action text,
   p_entity_type text default null,
   p_entity_id text default null,
@@ -138,14 +157,17 @@ security definer
 set search_path = public, pg_temp
 as $$
 declare
-  v_uid uuid := auth.uid();
   v_label text;
 begin
-  select display_name into v_label from public.operator_users where user_id = v_uid;
+  if p_actor is null then
+    raise exception 'not_authenticated' using errcode = '28000';
+  end if;
+
+  select display_name into v_label from public.operator_users where user_id = p_actor;
 
   insert into public.admin_audit_log (actor_user_id, actor_label, action, entity_type, entity_id, metadata)
   values (
-    v_uid,
+    p_actor,
     v_label,
     p_action,
     p_entity_type,
@@ -153,6 +175,62 @@ begin
     coalesce(p_metadata, '{}'::jsonb) || jsonb_build_object('profile', 'operational')
   );
 end;
+$$;
+
+-- assert_server_role(): a chamada precisa vir com o papel de serviço (JWT de
+-- service_role, usado somente pela Edge Function). Segunda barreira além do
+-- GRANT: se um GRANT a `authenticated` escapar no futuro, a função continua
+-- recusando chamadas do navegador. Interna.
+create or replace function public.assert_server_role()
+returns void
+language plpgsql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+begin
+  if coalesce(auth.role(), '') <> 'service_role' then
+    raise exception 'server_only' using errcode = '42501';
+  end if;
+end;
+$$;
+
+-- assert_operator_actor(): mesma regra de assert_operator(), mas para o ator
+-- informado pelo servidor (extraído da sessão validada no Auth). O banco não
+-- confia no servidor às cegas: o ator precisa estar ATIVO na allowlist. Interna.
+create or replace function public.assert_operator_actor(p_actor uuid)
+returns uuid
+language plpgsql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+begin
+  if p_actor is null then
+    raise exception 'not_authenticated' using errcode = '28000';
+  end if;
+
+  perform 1 from public.operator_users where user_id = p_actor and is_active;
+  if not found then
+    raise exception 'not_operator' using errcode = '42501';
+  end if;
+
+  return p_actor;
+end;
+$$;
+
+-- stock_envelope_valid(): o ciphertext gravado tem de ser um envelope AES-GCM
+-- produzido por `encryptText` (crypto.ts): [versão=1 | iv(12) | dados+tag(16)].
+-- Barra lixo e envelopes de outra versão antes de chegarem ao estoque.
+create or replace function public.stock_envelope_valid(p_value bytea)
+returns boolean
+language sql
+immutable
+set search_path = public, pg_temp
+as $$
+  select p_value is not null
+     and octet_length(p_value) between 30 and 4096
+     and get_byte(p_value, 0) = 1;
 $$;
 
 -- ----------------------------------------------------------------------------
@@ -331,7 +409,7 @@ begin
     raise exception 'product_not_found' using errcode = 'P0002';
   end if;
 
-  perform public.log_operator_action('product_updated', 'product', v_product.id::text,
+  perform public.log_operator_action(v_actor, 'product_updated', 'product', v_product.id::text,
     jsonb_build_object('fields', to_jsonb(v_keys)));
 
   return public.ops_product_projection(v_product);
@@ -363,6 +441,7 @@ begin
   end if;
 
   perform public.log_operator_action(
+    v_actor,
     case when p_active then 'product_activated' else 'product_deactivated' end,
     'product', v_product.id::text, '{}'::jsonb
   );
@@ -498,9 +577,14 @@ end;
 $$;
 
 -- ----------------------------------------------------------------------------
--- 7. Estoque — escrita (credencial chega CIFRADA pela Edge Function)
+-- 7. Estoque — escrita
 -- ----------------------------------------------------------------------------
-create or replace function public.ops_add_stock_unit(
+-- Cadastro de unidade: SOMENTE servidor. A Edge Function recebe e-mail/senha em
+-- texto (TLS), cifra com AES-256-GCM, confere a decifragem, calcula o
+-- fingerprint HMAC e só então chama esta função com a service role, passando o
+-- ator extraído da sessão validada no Auth.
+create or replace function public.srv_ops_add_stock_unit(
+  p_actor uuid,
   p_product_id uuid,
   p_email_enc_b64 text,
   p_password_enc_b64 text,
@@ -513,15 +597,27 @@ security definer
 set search_path = public, pg_temp
 as $$
 declare
-  v_actor uuid := public.assert_operator();
+  v_actor uuid;
   v_unit public.stock_units;
+  v_email bytea;
+  v_password bytea;
 begin
+  perform public.assert_server_role();
+  v_actor := public.assert_operator_actor(p_actor);
+
   if p_fingerprint is null or p_fingerprint !~ '^[0-9a-f]{64}$' then
     raise exception 'invalid_fingerprint' using errcode = '22023';
   end if;
 
-  if coalesce(p_email_enc_b64, '') = '' or coalesce(p_password_enc_b64, '') = '' then
-    raise exception 'invalid_payload' using errcode = '22023';
+  begin
+    v_email := decode(coalesce(p_email_enc_b64, ''), 'base64');
+    v_password := decode(coalesce(p_password_enc_b64, ''), 'base64');
+  exception when others then
+    raise exception 'invalid_ciphertext' using errcode = '22023';
+  end;
+
+  if not public.stock_envelope_valid(v_email) or not public.stock_envelope_valid(v_password) then
+    raise exception 'invalid_ciphertext' using errcode = '22023';
   end if;
 
   if char_length(coalesce(p_notes, '')) > 500 then
@@ -537,15 +633,14 @@ begin
       product_id, account_email_enc, account_password_enc, credential_fingerprint,
       notes, created_by
     )
-    values (p_product_id, decode(p_email_enc_b64, 'base64'), decode(p_password_enc_b64, 'base64'),
-            p_fingerprint, coalesce(p_notes, ''), v_actor)
+    values (p_product_id, v_email, v_password, p_fingerprint, coalesce(p_notes, ''), v_actor)
     returning * into v_unit;
   exception
     when unique_violation then
       raise exception 'duplicate_credential' using errcode = '23505';
   end;
 
-  perform public.log_operator_action('stock_unit_added', 'stock_unit', v_unit.id::text,
+  perform public.log_operator_action(v_actor, 'stock_unit_added', 'stock_unit', v_unit.id::text,
     jsonb_build_object('product_id', p_product_id));
 
   return jsonb_build_object('id', v_unit.id, 'status', v_unit.status, 'created_at', v_unit.created_at);
@@ -611,14 +706,16 @@ begin
          status_reason_note = v_note
    where id = p_stock_unit_id;
 
-  perform public.log_operator_action('stock_unit_status_changed', 'stock_unit', v_unit.id::text,
+  perform public.log_operator_action(v_actor, 'stock_unit_status_changed', 'stock_unit', v_unit.id::text,
     jsonb_build_object('from', v_unit.status, 'to', p_status, 'reason', v_reason, 'note', nullif(v_note, '')));
 
   return jsonb_build_object('id', v_unit.id, 'status', p_status, 'reason', v_reason, 'note', v_note);
 end;
 $$;
 
-create or replace function public.ops_import_stock_units(
+-- Importação em lote: SOMENTE servidor (mesmas garantias do cadastro unitário).
+create or replace function public.srv_ops_import_stock_units(
+  p_actor uuid,
   p_product_id uuid,
   p_rows jsonb,
   p_rejected jsonb default '[]'::jsonb,
@@ -630,8 +727,10 @@ security definer
 set search_path = public, pg_temp
 as $_$
 declare
-  v_actor uuid := public.assert_operator();
+  v_actor uuid;
   v_batch public.import_batches;
+  v_email bytea;
+  v_password bytea;
   v_row jsonb;
   v_imported integer := 0;
   v_duplicates integer := 0;
@@ -639,6 +738,9 @@ declare
   v_failures jsonb := '[]'::jsonb;
   v_total integer := 0;
 begin
+  perform public.assert_server_role();
+  v_actor := public.assert_operator_actor(p_actor);
+
   if not exists (select 1 from public.products where id = p_product_id and archived_at is null) then
     raise exception 'product_not_found' using errcode = 'P0002';
   end if;
@@ -664,14 +766,20 @@ begin
         raise exception 'invalid_fingerprint' using errcode = '22023';
       end if;
 
+      v_email := decode(coalesce(v_row ->> 'email_enc', ''), 'base64');
+      v_password := decode(coalesce(v_row ->> 'password_enc', ''), 'base64');
+      if not public.stock_envelope_valid(v_email) or not public.stock_envelope_valid(v_password) then
+        raise exception 'invalid_ciphertext' using errcode = '22023';
+      end if;
+
       insert into public.stock_units (
         product_id, account_email_enc, account_password_enc, credential_fingerprint,
         notes, import_batch_id, created_by
       )
       values (
         p_product_id,
-        decode(v_row ->> 'email_enc', 'base64'),
-        decode(v_row ->> 'password_enc', 'base64'),
+        v_email,
+        v_password,
         v_row ->> 'fingerprint',
         left(coalesce(v_row ->> 'notes', ''), 500),
         v_batch.id,
@@ -710,7 +818,7 @@ begin
          rejected_rows = v_total - v_imported
    where id = v_batch.id;
 
-  perform public.log_operator_action('stock_imported', 'import_batch', v_batch.id::text,
+  perform public.log_operator_action(v_actor, 'stock_imported', 'import_batch', v_batch.id::text,
     jsonb_build_object(
       'product_id', p_product_id,
       'total', v_total,
@@ -735,11 +843,24 @@ $_$;
 -- ----------------------------------------------------------------------------
 -- Internas (só chamadas de dentro de outras funções): nenhum cliente executa.
 revoke all on function public.assert_operator() from public, anon, authenticated;
-revoke all on function public.log_operator_action(text, text, text, jsonb) from public, anon, authenticated;
+revoke all on function public.assert_operator_actor(uuid) from public, anon, authenticated;
+revoke all on function public.assert_server_role() from public, anon, authenticated;
+revoke all on function public.stock_envelope_valid(bytea) from public, anon, authenticated;
+revoke all on function public.log_operator_action(uuid, text, text, text, jsonb) from public, anon, authenticated;
 revoke all on function public.ops_product_projection(public.products) from public, anon, authenticated;
 grant execute on function public.assert_operator() to service_role;
-grant execute on function public.log_operator_action(text, text, text, jsonb) to service_role;
+grant execute on function public.assert_operator_actor(uuid) to service_role;
+grant execute on function public.assert_server_role() to service_role;
+grant execute on function public.stock_envelope_valid(bytea) to service_role;
+grant execute on function public.log_operator_action(uuid, text, text, text, jsonb) to service_role;
 grant execute on function public.ops_product_projection(public.products) to service_role;
+
+-- Gravação de credenciais: SOMENTE service_role (Edge Function). Nem
+-- `authenticated` nem `anon` executam; PUBLIC também revogado.
+revoke all on function public.srv_ops_add_stock_unit(uuid, uuid, text, text, text, text) from public, anon, authenticated;
+revoke all on function public.srv_ops_import_stock_units(uuid, uuid, jsonb, jsonb, text) from public, anon, authenticated;
+grant execute on function public.srv_ops_add_stock_unit(uuid, uuid, text, text, text, text) to service_role;
+grant execute on function public.srv_ops_import_stock_units(uuid, uuid, jsonb, jsonb, text) to service_role;
 
 -- Painel operacional: ops_* + is_operator, sempre com o JWT do usuário.
 -- Cada ops_* começa por assert_operator(); anon não executa nenhuma.
@@ -767,3 +888,10 @@ comment on function public.is_operator() is
   'true quando auth.uid() está ativo em operator_users. Sem efeito colateral.';
 comment on function public.ops_update_product(uuid, jsonb) is
   'Atualização operacional de produto. Campos fora da lista fechada => operator_field_not_allowed (42501).';
+comment on function public.srv_ops_add_stock_unit(uuid, uuid, text, text, text, text) is
+  'Cadastro de unidade pelo perfil operacional. SOMENTE service_role (Edge Function admin-api): '
+  'ciphertext/fingerprint gerados no servidor; p_actor vem da sessão validada e é reconferido em operator_users.';
+comment on function public.srv_ops_import_stock_units(uuid, uuid, jsonb, jsonb, text) is
+  'Importação em lote pelo perfil operacional. SOMENTE service_role (Edge Function admin-api); mesmas garantias do cadastro unitário.';
+comment on function public.assert_server_role() is
+  'Recusa (server_only, 42501) qualquer chamada cujo JWT não seja de service_role. Interna.';
