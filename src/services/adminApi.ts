@@ -352,16 +352,14 @@ export const adminApi = {
 // ---------------------------------------------------------------------------
 
 /**
- * Produto como o perfil operacional o enxerga: sem custo, margem, autoria ou
- * histórico de preços. O preço aparece só para conferência (não é editável).
+ * Produto como o perfil operacional o enxerga: sem preço, categoria, custo,
+ * margem, autoria ou histórico de preços (exclusivos do perfil administrativo;
+ * o banco não devolve esses campos ao operador).
  */
 export interface OpsProduct {
   id: string;
   slug: string;
   name: string;
-  category_id: string;
-  category_label?: string;
-  price_cents: number;
   is_active: boolean;
   is_featured: boolean;
   max_quantity_per_order: number;

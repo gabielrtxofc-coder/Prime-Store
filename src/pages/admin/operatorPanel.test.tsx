@@ -46,8 +46,6 @@ const PRODUCT = {
   id: '11111111-1111-4111-8111-111111111111',
   slug: 'spotify-premium',
   name: 'Spotify Premium',
-  category_id: 'music',
-  price_cents: 1990,
   is_active: true,
   is_featured: false,
   max_quantity_per_order: 1,
@@ -355,6 +353,60 @@ describe('painel operacional (e-mail + senha, sem TOTP)', () => {
       expect(state.ops.updateProduct).toHaveBeenCalledWith(PRODUCT.id, { name: 'Spotify Premium Família' }),
     );
     expect(await screen.findByText('Produto "Spotify Premium Família" atualizado.')).toBeInTheDocument();
+    expect(state.adminCalls).toEqual([]);
+  });
+
+  it('produtos: tela não mostra preço nem categoria e edita todos os campos operacionais', async () => {
+    const user = userEvent.setup();
+    state.session = session();
+    renderAt('/admin');
+    const nav = await screen.findByRole('navigation', { name: 'Seções do painel' });
+    await user.click(within(nav).getByRole('button', { name: 'Produtos' }));
+
+    const table = await screen.findByRole('table');
+    expect(within(table).getByText(PRODUCT.name)).toBeInTheDocument();
+    const headers = within(table).getAllByRole('columnheader').map((cell) => cell.textContent);
+    expect(headers).toEqual(['Produto', 'Disponíveis', 'Situação', 'Ações']);
+    expect(within(table).queryByText(/R\$/)).not.toBeInTheDocument();
+    expect(within(table).queryByText(/Preço|Categoria/i)).not.toBeInTheDocument();
+
+    await user.click(within(table).getByRole('button', { name: 'Editar' }));
+    expect(screen.queryByLabelText(/Preço|Categoria|Custo|Margem/i)).not.toBeInTheDocument();
+    const replace = async (label: string, value: string) => {
+      const field = screen.getByLabelText(label);
+      await user.clear(field);
+      await user.type(field, value);
+    };
+    await replace('Nome', 'Nome Novo');
+    await replace('Resumo', 'Resumo novo');
+    await replace('Descrição', 'Descrição nova');
+    await replace('Instruções de uso', 'Instruções novas');
+    await replace('Condições (uma por linha)', 'Condição A{enter}Condição B');
+    await replace('Imagem (URL)', 'https://cdn.exemplo.com/novo.png');
+    await replace('Validade exibida', '60 dias');
+    await replace('Limite por pedido', '3');
+    await user.click(screen.getByLabelText('Destacar na vitrine'));
+    await user.click(screen.getByRole('button', { name: 'Salvar alterações' }));
+
+    await waitFor(() =>
+      expect(state.ops.updateProduct).toHaveBeenCalledWith(PRODUCT.id, {
+        name: 'Nome Novo',
+        short_description: 'Resumo novo',
+        description: 'Descrição nova',
+        instructions: 'Instruções novas',
+        conditions: ['Condição A', 'Condição B'],
+        image_url: 'https://cdn.exemplo.com/novo.png',
+        access_validity_label: '60 dias',
+        max_quantity_per_order: 3,
+        is_featured: true,
+      }),
+    );
+
+    // Ativo/inativo usa a ação própria (com confirmação).
+    state.ops.setProductActive.mockResolvedValue({ product: { ...PRODUCT, is_active: false } });
+    await user.click(within(screen.getByRole('table')).getByRole('button', { name: 'Desativar' }));
+    await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: /Desativar/ }));
+    await waitFor(() => expect(state.ops.setProductActive).toHaveBeenCalledWith(PRODUCT.id, false));
     expect(state.adminCalls).toEqual([]);
   });
 

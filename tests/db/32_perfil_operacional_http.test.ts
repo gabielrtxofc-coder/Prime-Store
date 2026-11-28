@@ -102,7 +102,7 @@ function buildDeps(client: Client, userId: string, aal: 'aal1' | 'aal2' = 'aal1'
   };
 }
 
-const SENSITIVE = /cost_cents|margin_cents|credential_fingerprint|account_email_enc|account_password_enc|sold_order_id|reservation_order_id|"password"|"email"/;
+const SENSITIVE = /price|categor|cost_cents|margin_cents|credential_fingerprint|account_email_enc|account_password_enc|sold_order_id|reservation_order_id|"password"|"email"/;
 
 async function newUser(prefix: string): Promise<string> {
   const rows = await runSql<{ id: string }>(`insert into auth.users (email) values ($1) returning id`, [
@@ -231,6 +231,55 @@ describe('admin-api (HTTP) — perfil operacional com e-mail + senha (AAL1)', ()
     expect(status).toBe(200);
     expect((body.product as { name: string }).name).toBe('Nome pelo operador');
     expect(text).not.toMatch(SENSITIVE);
+  });
+
+  it('respostas operacionais (HTTP) não trazem preço, categoria, custo, margem nem histórico de preços', async () => {
+    const forbidden = /"[^"]*(price|categor|cost|margin|history)[^"]*"\s*:/i;
+    const responses = [
+      await call({ action: 'ops.products.list' }),
+      await call({ action: 'ops.products.update', payload: { productId, patch: { short_description: 'Sem preço na resposta' } } }),
+      await call({ action: 'ops.stock.summary' }),
+      await call({ action: 'ops.stock.list', payload: { productId } }),
+      await call({ action: 'ops.session' }),
+    ];
+    for (const response of responses) {
+      expect(response.status).toBe(200);
+      expect(response.text).not.toMatch(forbidden);
+    }
+    // O valor do preço (5000) também não aparece como número em nenhuma resposta de produto.
+    const numbers = (value: unknown): number[] =>
+      Array.isArray(value)
+        ? value.flatMap(numbers)
+        : value && typeof value === 'object'
+          ? Object.values(value).flatMap(numbers)
+          : typeof value === 'number'
+            ? [value]
+            : [];
+    expect(numbers(responses[0].body)).not.toContain(5000);
+    expect(numbers(responses[1].body)).not.toContain(5000);
+  });
+
+  it('edita TODOS os campos operacionais permitidos via HTTP', async () => {
+    const patch = {
+      name: 'Nome HTTP',
+      short_description: 'Resumo HTTP',
+      description: 'Descrição HTTP',
+      instructions: 'Instruções HTTP',
+      conditions: ['Condição HTTP'],
+      image_url: 'https://cdn.exemplo.com/http.png',
+      access_validity_label: '45 dias',
+      max_quantity_per_order: 3,
+      is_featured: true,
+      is_active: true,
+    };
+    const { status, body } = await call({ action: 'ops.products.update', payload: { productId, patch } });
+    expect(status).toBe(200);
+    expect(body.product).toMatchObject(patch);
+    const stored = await runSql<{ price_cents: number; name: string }>(
+      `select price_cents, name from public.products where id = $1`,
+      [productId],
+    );
+    expect(stored[0]).toEqual({ price_cents: 5000, name: 'Nome HTTP' });
   });
 
   it('campo proibido (preço/custo/slug) → 403 field_not_allowed, nada é gravado', async () => {

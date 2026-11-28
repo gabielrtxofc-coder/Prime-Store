@@ -7,10 +7,10 @@ import { describeBackendError } from '../../services/backend/http';
  * Produtos — PERFIL OPERACIONAL.
  *
  * Mostra e altera apenas informações operacionais (nome, textos, imagem,
- * validade exibida, limite por pedido, destaque, ativo). Preço aparece só para
- * conferência; custo, margem, slug, categoria, histórico de preços e criação
- * de produtos ficam no perfil administrativo. O banco aplica a mesma regra
- * (ops_update_product recusa qualquer outro campo).
+ * validade exibida, limite por pedido, destaque, ativo). Preço, categoria,
+ * custo, margem, slug, histórico de preços e criação de produtos ficam no
+ * perfil administrativo — o banco nem devolve preço/categoria ao operador e
+ * ops_update_product recusa qualquer outro campo.
  */
 
 interface FormState {
@@ -64,7 +64,6 @@ function diff(product: OpsProduct, form: FormState): OpsProductPatch {
   return patch;
 }
 
-const currency = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' });
 
 export function OpsProducts() {
   const [products, setProducts] = useState<OpsProduct[]>([]);
@@ -196,7 +195,6 @@ export function OpsProducts() {
           <thead>
             <tr>
               <th>Produto</th>
-              <th>Preço</th>
               <th>Disponíveis</th>
               <th>Situação</th>
               <th>Ações</th>
@@ -206,7 +204,6 @@ export function OpsProducts() {
             {products.map((product) => (
               <tr key={product.id}>
                 <td>{product.name}</td>
-                <td>{currency.format((product.price_cents ?? 0) / 100)}</td>
                 <td>{product.available_units ?? 0}</td>
                 <td>
                   <span className={`admin-badge${product.is_active ? ' is-on' : ' is-off'}`}>
@@ -223,10 +220,10 @@ export function OpsProducts() {
               </tr>
             ))}
             {!loading && products.length === 0 && (
-              <tr><td colSpan={5} className="field-hint">Nenhum produto encontrado.</td></tr>
+              <tr><td colSpan={4} className="field-hint">Nenhum produto encontrado.</td></tr>
             )}
             {loading && (
-              <tr><td colSpan={5} className="field-hint">Carregando produtos…</td></tr>
+              <tr><td colSpan={4} className="field-hint">Carregando produtos…</td></tr>
             )}
           </tbody>
         </table>

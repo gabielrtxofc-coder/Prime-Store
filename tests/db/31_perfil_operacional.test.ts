@@ -99,7 +99,19 @@ const FORBIDDEN_OUTPUT_KEYS = [
   'customer_name',
   'created_by',
   'updated_by',
+  // Preço, categoria e histórico de preços: exclusivos do perfil administrativo.
+  'price_cents',
+  'category_id',
+  'category_label',
+  'old_price_cents',
+  'new_price_cents',
+  'old_cost_cents',
+  'new_cost_cents',
+  'price_history',
 ];
+
+/** Qualquer chave que lembre preço, categoria, custo, margem ou histórico de preço. */
+const FORBIDDEN_KEY_PATTERN = /price|categor|cost|margin|history/i;
 
 function collectKeys(value: unknown, keys = new Set<string>()): Set<string> {
   if (Array.isArray(value)) value.forEach((item) => collectKeys(item, keys));
@@ -116,6 +128,9 @@ function expectNoSensitiveKeys(value: unknown) {
   const keys = collectKeys(value);
   for (const forbidden of FORBIDDEN_OUTPUT_KEYS) {
     expect(keys.has(forbidden), `saída operacional expôs "${forbidden}"`).toBe(false);
+  }
+  for (const key of keys) {
+    expect(FORBIDDEN_KEY_PATTERN.test(key), `saída operacional expôs a chave ${key}`).toBe(false);
   }
 }
 
@@ -345,6 +360,113 @@ describe('perfil operacional — produtos', () => {
     expect(stored[0].name).not.toBe('Ok');
     expect(stored[0].price_cents).toBe(5000);
     expect(stored[0].cost_cents).toBe(1234);
+  });
+
+  it('nenhuma resposta operacional contém preço, categoria, custo, margem ou histórico de preços', async () => {
+    // Histórico de preço real existe no banco (alteração feita fora do perfil operacional).
+    await runSql(`update public.products set price_cents = 6100, cost_cents = 1300 where id = $1`, [productId]);
+    const outputs: Array<[string, unknown]> = [
+      ['ops_session', await opsCall(operator, `select public.ops_session() as r`)],
+      ['ops_list_products', await opsCall(operator, `select public.ops_list_products(null, true) as r`)],
+      ['ops_list_products(busca)', await opsCall(operator, `select public.ops_list_products('Produto', false) as r`)],
+      [
+        'ops_update_product',
+        await opsCall(operator, `select public.ops_update_product($1, $2::jsonb) as r`, [productId, JSON.stringify({ name: 'Sem preço' })]),
+      ],
+      ['ops_set_product_active', await opsCall(operator, `select public.ops_set_product_active($1, true) as r`, [productId])],
+      ['ops_stock_summary', await opsCall(operator, `select public.ops_stock_summary() as r`)],
+      ['ops_list_stock', await opsCall(operator, `select public.ops_list_stock($1, null, null, 50, 0) as r`, [productId])],
+    ];
+    for (const [name, output] of outputs) {
+      expect(output, name).toBeTruthy();
+      expectNoSensitiveKeys(output);
+    }
+    const listed = (outputs[1][1] as Array<Record<string, unknown>>).find((item) => item.id === productId);
+    expect(Object.keys(listed ?? {}).sort()).toEqual(
+      [
+        'access_validity_label', 'available_units', 'conditions', 'description', 'disabled_units', 'id',
+        'image_url', 'instructions', 'is_active', 'is_featured', 'max_quantity_per_order', 'name',
+        'reserved_units', 'short_description', 'slug', 'sold_units', 'updated_at',
+      ].sort(),
+    );
+    const projected = outputs[3][1] as Record<string, unknown>;
+    expect(Object.keys(projected).sort()).toEqual(
+      [
+        'access_validity_label', 'conditions', 'description', 'id', 'image_url', 'instructions', 'is_active',
+        'is_featured', 'max_quantity_per_order', 'name', 'short_description', 'slug', 'updated_at',
+      ].sort(),
+    );
+  });
+
+  it('o perfil administrativo continua recebendo preço e categoria', async () => {
+    const admin = await seedAdmin('admin');
+    const rows = await runAs<{ r: unknown }>(
+      `select public.admin_list_products(null, true) as r`,
+      [],
+      { role: 'authenticated', claims: { sub: admin, role: 'authenticated', aal: 'aal2' } },
+    );
+    const keys = collectKeys(rows[0].r);
+    expect(keys.has('price_cents')).toBe(true);
+    expect(keys.has('category_id')).toBe(true);
+  });
+
+  it('edição operacional funciona para TODOS os campos permitidos, sem tocar em preço/categoria/custo', async () => {
+    const before = await runSql<{ price_cents: number; cost_cents: number; category_id: string; slug: string }>(
+      `select price_cents, cost_cents, category_id, slug from public.products where id = $1`,
+      [productId],
+    );
+    const patch = {
+      name: 'Nome Completo Operacional',
+      short_description: 'Resumo operacional',
+      description: 'Descrição longa operacional',
+      instructions: 'Instruções operacionais',
+      conditions: ['Uso individual', 'Sem troca de senha'],
+      image_url: 'https://cdn.exemplo.com/produto.png',
+      access_validity_label: '90 dias',
+      max_quantity_per_order: 4,
+      is_featured: true,
+      is_active: false,
+    };
+    const result = await opsCall<Record<string, unknown>>(
+      operator,
+      `select public.ops_update_product($1, $2::jsonb) as r`,
+      [productId, JSON.stringify(patch)],
+    );
+    expect(result).toMatchObject(patch);
+    expectNoSensitiveKeys(result);
+
+    const stored = await runSql<Record<string, unknown>>(
+      `select name, short_description, description, instructions, conditions, image_url,
+              access_validity_label, max_quantity_per_order, is_featured, is_active,
+              price_cents, cost_cents, category_id, slug
+         from public.products where id = $1`,
+      [productId],
+    );
+    expect(stored[0]).toMatchObject({ ...patch, ...before[0] });
+
+    // Cada campo também pode ser alterado sozinho.
+    const single: Array<[string, unknown]> = [
+      ['name', 'Só o nome'],
+      ['short_description', 'Só o resumo'],
+      ['description', 'Só a descrição'],
+      ['instructions', 'Só as instruções'],
+      ['conditions', ['Só uma condição']],
+      ['image_url', 'https://cdn.exemplo.com/outra.png'],
+      ['access_validity_label', '30 dias'],
+      ['max_quantity_per_order', 2],
+      ['is_featured', false],
+      ['is_active', true],
+    ];
+    for (const [field, value] of single) {
+      const updated = await opsCall<Record<string, unknown>>(
+        operator,
+        `select public.ops_update_product($1, $2::jsonb) as r`,
+        [productId, JSON.stringify({ [field]: value })],
+      );
+      expect(updated[field], field).toEqual(value);
+    }
+    const after = await runSql(`select price_cents, cost_cents, category_id, slug from public.products where id = $1`, [productId]);
+    expect(after[0]).toEqual(before[0]);
   });
 
   it('respeita as restrições do produto (quantidade máxima válida)', async () => {

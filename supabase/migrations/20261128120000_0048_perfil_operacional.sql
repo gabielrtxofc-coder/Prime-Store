@@ -269,13 +269,13 @@ declare
   v_actor uuid := public.assert_operator();
   v_result jsonb;
 begin
-  -- Sem cost_cents, margin_cents, created_by/updated_by e histórico de preço.
+  -- Sem preço, categoria, custo, margem, autoria e histórico de preço: esses
+  -- dados são exclusivos do perfil administrativo.
   select coalesce(jsonb_agg(row_to_json(t)::jsonb order by t.name), '[]'::jsonb)
     into v_result
   from (
     select
-      p.id, p.slug, p.name, p.category_id, c.label as category_label,
-      p.price_cents,
+      p.id, p.slug, p.name,
       p.is_active, p.is_featured, p.max_quantity_per_order,
       p.access_validity_label,
       p.short_description, p.description, p.instructions, p.conditions,
@@ -285,7 +285,6 @@ begin
       coalesce(s.sold_units, 0) as sold_units,
       coalesce(s.disabled_units, 0) as disabled_units
     from public.products p
-    join public.product_categories c on c.id = p.category_id
     left join (
       select product_id,
              count(*) filter (where status = 'available') as available_units,
@@ -308,7 +307,8 @@ begin
 end;
 $$;
 
--- Projeção única devolvida pelas escritas de produto (nunca custo/autoria).
+-- Projeção única devolvida pelas escritas de produto (nunca preço, categoria,
+-- custo, margem ou autoria — exclusivos do perfil administrativo).
 create or replace function public.ops_product_projection(p_product public.products)
 returns jsonb
 language sql
@@ -320,8 +320,6 @@ as $$
     'id', p_product.id,
     'slug', p_product.slug,
     'name', p_product.name,
-    'category_id', p_product.category_id,
-    'price_cents', p_product.price_cents,
     'is_active', p_product.is_active,
     'is_featured', p_product.is_featured,
     'max_quantity_per_order', p_product.max_quantity_per_order,
