@@ -5,9 +5,12 @@ import { getBackendConfig } from '../../services/backend/config';
 import {
   canUseAdminDemo,
   clearPasswordRecovery,
+  describeRecoveryLinkError,
   getCurrentSession,
+  getRecoveryLinkError,
   isAdminDemoSession,
   isPasswordRecoveryPending,
+  markRecoveryLinkInvalid,
   setAdminDemoSession,
   signOutAdmin,
   type AdminSession,
@@ -78,9 +81,20 @@ export function AdminPage() {
   const [recovery, setRecovery] = useState(false);
   // Conta que é operadora E administradora pediu o painel completo (TOTP).
   const [wantsFullAccess, setWantsFullAccess] = useState(false);
+  // Aviso de sucesso exibido na tela de entrada (ex.: senha redefinida).
+  const [loginNotice, setLoginNotice] = useState<string | null>(null);
+  // Link de recuperação expirado/inválido: explicado na tela de entrada.
+  const [linkErrorMessage, setLinkErrorMessage] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     const result = await getCurrentSession();
+    // `type=recovery` na URL, mas o Supabase não abriu sessão nenhuma: o link
+    // não vale (expirado, já usado ou adulterado). Não fica preso em branco.
+    if (isPasswordRecoveryPending() && result.ok && !result.value) {
+      markRecoveryLinkInvalid('invalid');
+    }
+    const linkError = getRecoveryLinkError();
+    setLinkErrorMessage(linkError ? describeRecoveryLinkError(linkError) : null);
     setRecovery(isPasswordRecoveryPending());
     if (!result.ok) {
       setError(result.message);
@@ -161,8 +175,13 @@ export function AdminPage() {
   if (!session) {
     return (
       <AdminLogin
-        onSignedIn={refresh}
+        onSignedIn={async () => {
+          setLoginNotice(null);
+          await refresh();
+        }}
         initialError={error}
+        initialNotice={loginNotice}
+        linkErrorMessage={linkErrorMessage}
         demoAvailable={demoAvailable}
         onStartDemo={enableDemo}
         backendConfigured={configured}
@@ -174,8 +193,17 @@ export function AdminPage() {
     return (
       <AdminNewPassword
         onDone={async () => {
+          // Senha nova gravada: encerra a sessão aberta pelo link (e as demais
+          // sessões da conta) e volta à entrada, onde a pessoa entra com a
+          // senha nova. Assim o link não fica valendo como "login" e fica
+          // confirmado que a senha nova funciona.
+          await signOutAdmin();
+          clearPasswordRecovery();
           setRecovery(false);
-          await refresh();
+          setSession(null);
+          setWantsFullAccess(false);
+          setTab('overview');
+          setLoginNotice('Senha alterada com sucesso. Entre com seu e-mail e a nova senha.');
         }}
         onSignOut={logout}
       />

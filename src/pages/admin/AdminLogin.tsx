@@ -15,6 +15,10 @@ interface AdminLoginProps {
    * é oferecido — antes desta correção o visitante ficava sem caminho nenhum.
    */
   backendConfigured?: boolean;
+  /** Mensagem de sucesso a exibir ao abrir (ex.: senha redefinida). */
+  initialNotice?: string | null;
+  /** Link de recuperação expirado/inválido: explicação + caminho para um novo. */
+  linkErrorMessage?: string | null;
 }
 
 export function AdminLogin({
@@ -23,17 +27,21 @@ export function AdminLogin({
   demoAvailable = false,
   onStartDemo,
   backendConfigured = true,
+  initialNotice = null,
+  linkErrorMessage = null,
 }: AdminLoginProps) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [error, setError] = useState<string | null>(initialError);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(initialError ?? linkErrorMessage);
+  const [notice, setNotice] = useState<string | null>(initialNotice);
   const [busy, setBusy] = useState(false);
+  const [sending, setSending] = useState(false);
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setBusy(true);
     setError(null);
+    setNotice(null);
     const result = await signInWithPassword(email, password);
     setBusy(false);
     if (!result.ok) {
@@ -49,8 +57,18 @@ export function AdminLogin({
       setError('Informe o e-mail da conta antes de solicitar a recuperação.');
       return;
     }
-    await requestPasswordReset(email);
-    setNotice('Se a conta existir, enviamos um link de redefinição para o e-mail informado.');
+    setSending(true);
+    setError(null);
+    setNotice(null);
+    const result = await requestPasswordReset(email);
+    setSending(false);
+    if (!result.ok) {
+      // Falha real (rede, serviço, limite): nunca dizemos "enviado".
+      setError(result.message);
+      return;
+    }
+    // Mesmo texto para conta existente ou não (proteção contra enumeração).
+    setNotice('Se a conta existir, enviamos um link de redefinição para o e-mail informado. O link vale por 1 hora.');
   };
 
   return (
@@ -109,7 +127,9 @@ export function AdminLogin({
         )}
 
         {backendConfigured && (
-          <button className="link-button" type="button" onClick={recover}>Esqueci minha senha</button>
+          <button className="link-button" type="button" onClick={recover} disabled={sending}>
+            {sending ? 'Enviando link…' : 'Esqueci minha senha'}
+          </button>
         )}
 
         {demoAvailable && onStartDemo && (

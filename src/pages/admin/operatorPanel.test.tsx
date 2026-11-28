@@ -18,7 +18,9 @@ import { ToastProvider } from '../../context/ToastContext';
  *  - a edição de produto envia só campos operacionais (nunca preço/custo);
  *  - conta que é admin + operador continua podendo pedir o painel completo
  *    (que segue exigindo TOTP);
- *  - recuperação de senha mostra a tela de nova senha.
+ *  - recuperação de senha: pedido aceito x falha real (sem "enviado" falso),
+ *    link válido/expirado/inválido, senha salva, sessão do link encerrada e
+ *    entrada com a senha nova (sem TOTP no perfil operacional).
  *
  * A autorização real é do banco (assert_operator / assert_admin) — ver
  * tests/db/31_perfil_operacional.test.ts e 32_perfil_operacional_http.test.ts.
@@ -97,7 +99,12 @@ const UNIT = {
 const state = vi.hoisted(() => ({
   session: null as SessionState | null,
   recovery: false,
+  linkError: null as null | 'expired' | 'invalid',
+  /** Senha "cadastrada" no Auth simulado; updatePassword troca. */
+  password: 'SenhaAntiga1',
+  signOutCalls: 0,
   updatePasswordMock: vi.fn(),
+  resetMock: vi.fn(),
   adminCalls: [] as string[],
   ops: {
     listProducts: vi.fn(),
@@ -118,9 +125,37 @@ vi.mock('../../services/adminAuth', () => ({
   canUseAdminDemo: () => false,
   setAdminDemoSession: () => undefined,
   getCurrentSession: async () => ({ ok: true as const, value: state.session }),
-  signOutAdmin: async () => undefined,
-  signInWithPassword: vi.fn(async () => ({ ok: false as const, message: 'x' })),
-  requestPasswordReset: vi.fn(async () => ({ ok: true as const, value: true as const })),
+  signOutAdmin: async () => {
+    state.signOutCalls += 1;
+    state.session = null;
+  },
+  signInWithPassword: vi.fn(async (_email: string, password: string) => {
+    if (password !== state.password) return { ok: false as const, message: 'E-mail ou senha inválidos.' };
+    state.session = {
+      userId: '00000000-0000-4000-8000-000000000009',
+      email: 'operador@prime-store.test',
+      currentLevel: 'aal1',
+      nextLevel: 'aal1',
+      pendingTotp: false,
+      factors: [],
+      pendingFactors: [],
+      isAdmin: false,
+      mfaSatisfied: false,
+      isOperator: true,
+      adminCheckError: null,
+      factorError: null,
+      canEnrollMore: true,
+    } as never;
+    return { ok: true as const, value: state.session };
+  }),
+  requestPasswordReset: state.resetMock,
+  getRecoveryLinkError: () => state.linkError,
+  markRecoveryLinkInvalid: (reason: 'expired' | 'invalid' = 'invalid') => {
+    state.linkError = reason;
+    state.recovery = false;
+  },
+  describeRecoveryLinkError: (reason: 'expired' | 'invalid') =>
+    reason === 'expired' ? 'Este link de redefinição expirou ou já foi usado.' : 'Este link de redefinição é inválido ou está incompleto.',
   startTotpEnrollment: vi.fn(async () => ({
     ok: true as const,
     value: { factorId: 'factor-novo', qrCode: 'data:image/svg+xml;base64,PHN2Zy8+', secret: 'SEGREDO' },
@@ -190,9 +225,17 @@ beforeEach(() => {
   vi.stubEnv('VITE_ADMIN_DEMO', 'false');
   state.session = null;
   state.recovery = false;
+  state.linkError = null;
+  state.password = 'SenhaAntiga1';
+  state.signOutCalls = 0;
   state.adminCalls = [];
   state.updatePasswordMock.mockReset();
-  state.updatePasswordMock.mockResolvedValue({ ok: true, value: true });
+  state.updatePasswordMock.mockImplementation(async (next: string) => {
+    state.password = next;
+    return { ok: true, value: true };
+  });
+  state.resetMock.mockReset();
+  state.resetMock.mockResolvedValue({ ok: true, value: true });
   for (const mock of Object.values(state.ops)) mock.mockReset();
   state.ops.listProducts.mockResolvedValue({ products: [PRODUCT] });
   state.ops.stockSummary.mockResolvedValue(SUMMARY);
@@ -387,10 +430,93 @@ describe('recuperação de senha', () => {
 
     await user.clear(screen.getByLabelText('Repita a nova senha'));
     await user.type(screen.getByLabelText('Repita a nova senha'), 'NovaSenha123');
-    state.recovery = false;
     await user.click(screen.getByRole('button', { name: 'Salvar nova senha' }));
     await waitFor(() => expect(state.updatePasswordMock).toHaveBeenCalledWith('NovaSenha123'));
+
+    // Sessão aberta pelo link é encerrada; volta à entrada com aviso claro.
+    expect(await screen.findByText('Senha alterada com sucesso. Entre com seu e-mail e a nova senha.')).toBeInTheDocument();
+    expect(state.signOutCalls).toBe(1);
+    expect(screen.queryByText('Operação diária')).not.toBeInTheDocument();
+
+    // Senha antiga não entra mais.
+    await user.type(screen.getByLabelText('E-mail'), 'operador@prime-store.test');
+    await user.type(screen.getByLabelText('Senha'), 'SenhaAntiga1');
+    await user.click(screen.getByRole('button', { name: 'Entrar' }));
+    expect(await screen.findByText('E-mail ou senha inválidos.')).toBeInTheDocument();
+
+    // Senha nova entra direto no painel operacional — sem TOTP.
+    await user.clear(screen.getByLabelText('Senha'));
+    await user.type(screen.getByLabelText('Senha'), 'NovaSenha123');
+    await user.click(screen.getByRole('button', { name: 'Entrar' }));
     expect(await screen.findByText('Operação diária')).toBeInTheDocument();
+    expect(screen.queryByText(/código do autenticador/i)).not.toBeInTheDocument();
+    expect(state.adminCalls).toEqual([]);
+  });
+
+  it('erro ao salvar a nova senha é exibido e a tela continua aberta', async () => {
+    const user = userEvent.setup();
+    state.recovery = true;
+    state.session = session();
+    state.updatePasswordMock.mockResolvedValue({ ok: false, message: 'A nova senha precisa ser diferente da anterior.' });
+    renderAt('/admin');
+    await screen.findByRole('heading', { name: 'Definir nova senha' });
+    await user.type(screen.getByLabelText('Nova senha'), 'SenhaAntiga1');
+    await user.type(screen.getByLabelText('Repita a nova senha'), 'SenhaAntiga1');
+    await user.click(screen.getByRole('button', { name: 'Salvar nova senha' }));
+    expect(await screen.findByText('A nova senha precisa ser diferente da anterior.')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Definir nova senha' })).toBeInTheDocument();
+    expect(state.signOutCalls).toBe(0);
+  });
+
+  it('pedido de recuperação aceito: mensagem neutra (não revela se a conta existe)', async () => {
+    const user = userEvent.setup();
+    renderAt('/admin');
+    await user.type(await screen.findByLabelText('E-mail'), 'operador@prime-store.test');
+    await user.click(screen.getByRole('button', { name: 'Esqueci minha senha' }));
+    expect(state.resetMock).toHaveBeenCalledWith('operador@prime-store.test');
+    expect(await screen.findByText(/Se a conta existir, enviamos um link de redefinição/)).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('falha real no envio (rede/serviço): mostra o erro e NUNCA diz que enviou', async () => {
+    const user = userEvent.setup();
+    state.resetMock.mockResolvedValue({
+      ok: false,
+      message: 'Sem comunicação com o serviço de autenticação. Verifique sua conexão e tente novamente. Nenhum e-mail foi enviado.',
+    });
+    renderAt('/admin');
+    await user.type(await screen.findByLabelText('E-mail'), 'operador@prime-store.test');
+    await user.click(screen.getByRole('button', { name: 'Esqueci minha senha' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Nenhum e-mail foi enviado.');
+    expect(screen.queryByText(/enviamos um link/)).not.toBeInTheDocument();
+  });
+
+  it('pedir recuperação sem e-mail orienta a preencher o campo (sem chamar o serviço)', async () => {
+    const user = userEvent.setup();
+    renderAt('/admin');
+    await user.click(await screen.findByRole('button', { name: 'Esqueci minha senha' }));
+    expect(await screen.findByText('Informe o e-mail da conta antes de solicitar a recuperação.')).toBeInTheDocument();
+    expect(state.resetMock).not.toHaveBeenCalled();
+  });
+
+  it('link expirado: tela de entrada explica e permite pedir um novo link', async () => {
+    const user = userEvent.setup();
+    state.linkError = 'expired';
+    renderAt('/admin');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Este link de redefinição expirou ou já foi usado.');
+    expect(screen.queryByRole('heading', { name: 'Definir nova senha' })).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText('E-mail'), 'operador@prime-store.test');
+    await user.click(screen.getByRole('button', { name: 'Esqueci minha senha' }));
+    expect(await screen.findByText(/Se a conta existir, enviamos/)).toBeInTheDocument();
+  });
+
+  it('link inválido (type=recovery sem sessão aberta pelo Supabase): explicado, sem tela em branco', async () => {
+    state.recovery = true;
+    state.session = null;
+    renderAt('/admin');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Este link de redefinição é inválido ou está incompleto.');
+    expect(screen.queryByRole('heading', { name: 'Definir nova senha' })).not.toBeInTheDocument();
+    expect(state.recovery).toBe(false);
   });
 
   it('senha curta é recusada na própria tela', async () => {
