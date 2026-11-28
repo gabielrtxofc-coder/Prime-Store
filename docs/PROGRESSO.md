@@ -3,6 +3,26 @@
 > Atualizado em 2026-11-10. Este arquivo existe para que outra sessão consiga
 > retomar o trabalho sem depender do histórico de conversa.
 
+## Autenticação operacional simplificada (2026-11-28)
+
+- Perfil operacional com e-mail + senha (sem TOTP/passkey/PIN): migração
+  `20261128120000_0048_perfil_operacional.sql`, ações `ops.*` na `admin-api`,
+  painel "Operação diária" (Estoque, Produtos), tela de nova senha.
+- Admin completo inalterado (allowlist + AAL2). Contas existentes preservadas.
+- Provisionamento: `scripts/provision-operator.sql` (idempotente; reativa
+  inativos; erro explícito se UUID não existir).
+- Correções da auditoria da PR #17 (2026-11-28):
+  - gravação de credenciais só pelo servidor (`srv_ops_*`, `service_role` +
+    ator validado);
+  - provisionamento corrigido;
+  - recuperação de senha sem "enviado" falso, com link expirado/inválido
+    tratado e sessão encerrada após a troca.
+- Preço e categoria removidos das respostas operacionais (só no perfil administrativo).
+- Testes: `npm test` 259/259 · `test:db` 581/581.
+- Relatórios: [`auditoria/autenticacao-operacional/RELATORIO.md`](./auditoria/autenticacao-operacional/RELATORIO.md),
+  [`auditoria/autenticacao-operacional/CORRECOES-PR17.md`](./auditoria/autenticacao-operacional/CORRECOES-PR17.md).
+- Nada publicado: sem merge, sem migração em produção, sem deploy.
+
 ## Missão 08 (reconciliação Supabase) — migrações aplicadas; funções/smoke BLOQUEADOS
 
 Relatório completo: [`missao-08-reconciliacao-supabase.md`](./missao-08-reconciliacao-supabase.md).

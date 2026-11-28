@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
  * Endurecimento do MFA administrativo — testes do serviço de autenticação.
@@ -57,8 +57,14 @@ const h = vi.hoisted(() => {
     concurrentRemoveAll: false,
     /** Simula claim AAL2 obsoleto: o token refreshed segue aal2 mesmo sem fatores. */
     staleClaimAfterRemoval: false,
-    adminStatus: { is_admin: true, mfa_satisfied: true } as { is_admin: boolean; mfa_satisfied: boolean },
+    adminStatus: { is_admin: true, mfa_satisfied: true } as { is_admin: boolean; mfa_satisfied: boolean; is_operator?: boolean },
     adminThrow: null as unknown,
+    updateUserCalls: [] as Array<{ password?: string }>,
+    updateUserError: null as { message: string } | null,
+    authEvents: [] as Array<(event: string) => void>,
+    resetCalls: [] as Array<{ email: string; options?: { redirectTo?: string } }>,
+    resetError: null as null | { message: string; status?: number; code?: string; name?: string },
+    resetThrow: null as unknown,
   };
   return api;
 });
@@ -82,7 +88,19 @@ vi.mock('@supabase/supabase-js', () => ({
         return { data: { session: h.session }, error: null };
       },
       signOut: async () => ({}),
-      resetPasswordForEmail: async () => ({ data: {}, error: null }),
+      resetPasswordForEmail: async (email: string, options?: { redirectTo?: string }) => {
+        h.resetCalls.push({ email, options });
+        if (h.resetThrow) throw h.resetThrow;
+        return h.resetError ? { data: null, error: h.resetError } : { data: {}, error: null };
+      },
+      updateUser: async (params: { password?: string }) => {
+        h.updateUserCalls.push(params);
+        return h.updateUserError ? { data: null, error: h.updateUserError } : { data: { user: {} }, error: null };
+      },
+      onAuthStateChange: (callback: (event: string) => void) => {
+        h.authEvents.push(callback);
+        return { data: { subscription: { unsubscribe: () => undefined } } };
+      },
       mfa: {
         getAuthenticatorAssuranceLevel: async () => {
           if (h.getAalThrow) throw h.getAalThrow;
@@ -189,6 +207,12 @@ function resetState() {
   h.staleClaimAfterRemoval = false;
   h.adminStatus = { is_admin: true, mfa_satisfied: true };
   h.adminThrow = null;
+  h.updateUserCalls = [];
+  h.updateUserError = null;
+  h.authEvents = [];
+  h.resetCalls = [];
+  h.resetError = null;
+  h.resetThrow = null;
 }
 
 beforeEach(resetState);
@@ -881,5 +905,204 @@ describe('cache por administrador, revalidação no descarte e seleção — rod
     if (result.ok) expect(result.value).toBeNull();
     expect(h.unenrollCalls).toEqual([]);
     expect(h.refreshCalls).toBe(0);
+  });
+});
+
+describe('adminAuth — perfil operacional e recuperação de senha', () => {
+  it('sessão de operador (e-mail + senha, AAL1) expõe isOperator sem exigir MFA', async () => {
+    const auth = await loadAuth();
+    h.adminStatus = { is_admin: false, mfa_satisfied: false, is_operator: true };
+    const result = await auth.getCurrentSession();
+    expect(result.ok).toBe(true);
+    if (!result.ok || !result.value) throw new Error('sessão esperada');
+    expect(result.value.isOperator).toBe(true);
+    expect(result.value.isAdmin).toBe(false);
+    expect(result.value.mfaSatisfied).toBe(false);
+  });
+
+  it('sem o campo is_operator (backend antigo) o perfil operacional fica desligado (fail-closed)', async () => {
+    const auth = await loadAuth();
+    h.adminStatus = { is_admin: false, mfa_satisfied: false };
+    const result = await auth.getCurrentSession();
+    if (!result.ok || !result.value) throw new Error('sessão esperada');
+    expect(result.value.isOperator).toBe(false);
+  });
+
+  it('falha ao verificar permissões não libera o perfil operacional', async () => {
+    const auth = await loadAuth();
+    h.adminThrow = new Error('Failed to fetch');
+    const result = await auth.getCurrentSession();
+    if (!result.ok || !result.value) throw new Error('sessão esperada');
+    expect(result.value.isOperator).toBe(false);
+    expect(result.value.adminCheckError).toBeTruthy();
+  });
+
+  it('evento PASSWORD_RECOVERY marca a recuperação pendente; updatePassword grava e limpa', async () => {
+    const auth = await loadAuth();
+    await auth.getCurrentSession();
+    expect(auth.isPasswordRecoveryPending()).toBe(false);
+    for (const callback of h.authEvents) callback('PASSWORD_RECOVERY');
+    expect(auth.isPasswordRecoveryPending()).toBe(true);
+
+    const result = await auth.updatePassword('NovaSenha123');
+    expect(result.ok).toBe(true);
+    expect(h.updateUserCalls).toEqual([{ password: 'NovaSenha123' }]);
+    expect(auth.isPasswordRecoveryPending()).toBe(false);
+  });
+
+  it('updatePassword recusa senha curta sem chamar o Supabase', async () => {
+    const auth = await loadAuth();
+    const result = await auth.updatePassword('curta');
+    expect(result.ok).toBe(false);
+    expect(h.updateUserCalls).toEqual([]);
+  });
+
+  it('updatePassword traduz erro de senha repetida', async () => {
+    const auth = await loadAuth();
+    h.updateUserError = { message: 'New password should be different from the old password.' };
+    const result = await auth.updatePassword('MesmaSenha123');
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.message).toBe('A nova senha precisa ser diferente da anterior.');
+  });
+
+  describe('recuperação de senha — pedido do link', () => {
+    it('pedido aceito: normaliza o e-mail e redireciona para /admin', async () => {
+      const auth = await loadAuth();
+      const result = await auth.requestPasswordReset('  Operador@Prime-Store.TEST ');
+      expect(result).toEqual({ ok: true, value: true });
+      expect(h.resetCalls).toEqual([
+        { email: 'operador@prime-store.test', options: { redirectTo: `${window.location.origin}/admin` } },
+      ]);
+    });
+
+    it('erro retornado pelo Supabase (sem exceção) NÃO vira sucesso', async () => {
+      const auth = await loadAuth();
+      h.resetError = { message: 'Error sending recovery email', status: 500, code: 'unexpected_failure' };
+      const result = await auth.requestPasswordReset('operador@prime-store.test');
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+      expect(result.message).toBe(
+        'O serviço de e-mail está indisponível no momento. Tente novamente em alguns minutos. Nenhum e-mail foi enviado.',
+      );
+    });
+
+    it('falha de rede (exceção ou AuthRetryableFetchError) vira erro claro', async () => {
+      const auth = await loadAuth();
+      h.resetThrow = new TypeError('Failed to fetch');
+      const thrown = await auth.requestPasswordReset('operador@prime-store.test');
+      expect(thrown.ok).toBe(false);
+      if (!thrown.ok) expect(thrown.message).toMatch(/^Sem comunicação com o serviço de autenticação.*Nenhum e-mail foi enviado\.$/);
+
+      h.resetThrow = null;
+      h.resetError = { message: 'Failed to fetch', status: 0, name: 'AuthRetryableFetchError' };
+      const returned = await auth.requestPasswordReset('operador@prime-store.test');
+      expect(returned.ok).toBe(false);
+      if (!returned.ok) expect(returned.message).toMatch(/^Sem comunicação/);
+    });
+
+    it('limite de envio (429) vira erro claro, sem dizer que enviou', async () => {
+      const auth = await loadAuth();
+      h.resetError = { message: 'email rate limit exceeded', status: 429, code: 'over_email_send_rate_limit' };
+      const result = await auth.requestPasswordReset('operador@prime-store.test');
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.message).toBe('Limite de envios de e-mail atingido. Aguarde alguns minutos e tente novamente. Nenhum e-mail foi enviado.');
+    });
+
+    it('e-mail mal formado é recusado sem chamar o Supabase', async () => {
+      const auth = await loadAuth();
+      for (const email of ['', 'sem-arroba', 'a@b', '   ']) {
+        const result = await auth.requestPasswordReset(email);
+        expect(result.ok, email).toBe(false);
+      }
+      expect(h.resetCalls).toEqual([]);
+    });
+
+    it('conta inexistente: o Supabase responde sucesso e o serviço também (sem enumeração)', async () => {
+      const auth = await loadAuth();
+      const existing = await auth.requestPasswordReset('existe@prime-store.test');
+      const missing = await auth.requestPasswordReset('nao-existe@prime-store.test');
+      expect(missing).toEqual(existing);
+    });
+  });
+
+  describe('recuperação de senha — link aberto', () => {
+    afterEach(() => {
+      window.history.replaceState(null, '', '/');
+    });
+
+    it('link expirado (error_code=otp_expired no fragmento): marcado como expirado, sem modo recuperação, URL limpa', async () => {
+      window.history.replaceState(
+        null,
+        '',
+        '/admin#error=access_denied&error_code=otp_expired&error_description=Email+link+is+invalid+or+has+expired',
+      );
+      const auth = await loadAuth();
+      await auth.getCurrentSession();
+      expect(auth.getRecoveryLinkError()).toBe('expired');
+      expect(auth.isPasswordRecoveryPending()).toBe(false);
+      expect(window.location.hash).toBe('');
+      expect(window.location.pathname).toBe('/admin');
+      expect(auth.describeRecoveryLinkError('expired')).toMatch(/expirou ou já foi usado/);
+    });
+
+    it('link inválido (erro na query, fluxo PKCE): marcado como inválido', async () => {
+      window.history.replaceState(null, '', '/admin?error=access_denied&error_code=bad_code_verifier&error_description=invalid');
+      const auth = await loadAuth();
+      await auth.getCurrentSession();
+      expect(auth.getRecoveryLinkError()).toBe('invalid');
+      expect(window.location.search).toBe('');
+      expect(auth.describeRecoveryLinkError('invalid')).toMatch(/inválido ou está incompleto/);
+    });
+
+    it('link válido: modo recuperação, sem erro de link', async () => {
+      window.history.replaceState(null, '', '/admin#access_token=x&refresh_token=y&type=recovery');
+      const auth = await loadAuth();
+      await auth.getCurrentSession();
+      expect(auth.isPasswordRecoveryPending()).toBe(true);
+      expect(auth.getRecoveryLinkError()).toBeNull();
+    });
+
+    it('markRecoveryLinkInvalid encerra o modo recuperação; login bem-sucedido limpa o aviso', async () => {
+      window.history.replaceState(null, '', '/admin#access_token=x&type=recovery');
+      const auth = await loadAuth();
+      await auth.getCurrentSession();
+      auth.markRecoveryLinkInvalid();
+      expect(auth.isPasswordRecoveryPending()).toBe(false);
+      expect(auth.getRecoveryLinkError()).toBe('invalid');
+      h.session = { access_token: 'tok', user: { id: 'u-op', email: 'operador@prime-store.test' } };
+      const login = await auth.signInWithPassword('operador@prime-store.test', 'NovaSenha123');
+      expect(login.ok).toBe(true);
+      expect(auth.getRecoveryLinkError()).toBeNull();
+    });
+
+    it('sessão do link expirada ao salvar: mensagem orienta pedir novo link', async () => {
+      const auth = await loadAuth();
+      h.updateUserError = { message: 'Auth session missing!' };
+      const result = await auth.updatePassword('NovaSenha123');
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.message).toBe('O link de redefinição expirou durante o uso. Solicite um novo link e tente de novo.');
+    });
+
+    it('conta com TOTP verificado (exigência do Supabase): mensagem clara, sem prometer sucesso', async () => {
+      const auth = await loadAuth();
+      h.updateUserError = { message: 'AAL2 session is required to update email or password when MFA is enabled.' };
+      const result = await auth.updatePassword('NovaSenha123');
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.message).toMatch(/verificação em duas etapas ativa/);
+    });
+  });
+
+  it('link de recuperação na URL (type=recovery) é detectado antes do cliente consumir o fragmento', async () => {
+    window.history.replaceState(null, '', '/admin#access_token=x&type=recovery');
+    try {
+      const auth = await loadAuth();
+      await auth.getCurrentSession();
+      expect(auth.isPasswordRecoveryPending()).toBe(true);
+      await auth.signOutAdmin();
+      expect(auth.isPasswordRecoveryPending()).toBe(false);
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
   });
 });

@@ -4,11 +4,16 @@ import { invokeFunction } from './backend/http';
 import { demoAdminInvoke, isAdminDemoAvailable } from './adminDemoData';
 
 /**
- * Autenticação do painel administrativo.
+ * Autenticação do painel (dois perfis).
  *
  * - Login por e-mail/senha (Supabase Auth) — cadastro público desativado.
- * - Segunda etapa obrigatória por TOTP (AAL2). O token de sessão sozinho (AAL1)
- *   não autoriza nenhuma ação administrativa.
+ * - PERFIL OPERACIONAL (estoque e informações de produto): e-mail + senha
+ *   bastam. O banco decide pela allowlist `operator_users` (assert_operator);
+ *   nenhum TOTP, passkey ou PIN é exigido.
+ * - PERFIL ADMINISTRATIVO (pedidos, pagamentos, reembolsos, credenciais,
+ *   preço/custo, auditoria): segunda etapa por TOTP (AAL2) continua
+ *   obrigatória. O token de sessão sozinho (AAL1) não autoriza nenhuma ação
+ *   administrativa.
  * - Nenhuma chave privilegiada é usada no navegador: apenas a chave pública
  *   `anon`, e a autorização real acontece no banco (`assert_admin`).
  *
@@ -32,6 +37,85 @@ import { demoAdminInvoke, isAdminDemoAvailable } from './adminDemoData';
 export const MAX_TOTP_FACTORS = 2;
 
 let client: SupabaseClient | null = null;
+
+/**
+ * Recuperação de senha: o link do e-mail volta para `/admin` com
+ * `type=recovery` no fragmento. O cliente do Supabase troca o link por uma
+ * sessão; enquanto a nova senha não for definida, o painel mostra SOMENTE o
+ * formulário de nova senha.
+ *
+ * Link expirado/inválido: o Supabase redireciona com `error_code` (ex.:
+ * `otp_expired`) no fragmento ou na query. Isso é lido ANTES de o cliente
+ * consumir a URL, para a tela de entrada explicar o que houve e oferecer um
+ * novo link — em vez de cair silenciosamente no formulário de login.
+ */
+let passwordRecoveryPending = false;
+
+export type RecoveryLinkError = 'expired' | 'invalid';
+let recoveryLinkError: RecoveryLinkError | null = null;
+
+function urlParams(): URLSearchParams[] {
+  if (typeof window === 'undefined') return [];
+  const hash = (window.location.hash ?? '').replace(/^#/, '');
+  const search = (window.location.search ?? '').replace(/^\?/, '');
+  return [new URLSearchParams(hash), new URLSearchParams(search)];
+}
+
+function detectRecoveryInUrl(): boolean {
+  return urlParams().some((params) => params.get('type') === 'recovery');
+}
+
+/** Lê `error`/`error_code` devolvidos pelo Supabase no redirecionamento do link. */
+export function detectRecoveryLinkErrorInUrl(): RecoveryLinkError | null {
+  for (const params of urlParams()) {
+    const code = (params.get('error_code') ?? '').toLowerCase();
+    const errorName = (params.get('error') ?? '').toLowerCase();
+    const description = (params.get('error_description') ?? '').toLowerCase();
+    if (!code && !errorName && !description) continue;
+    if (code === 'otp_expired' || /expired/.test(description)) return 'expired';
+    return 'invalid';
+  }
+  return null;
+}
+
+/** Remove os parâmetros de erro do link da barra de endereços (sem recarregar). */
+function stripAuthErrorFromUrl(): void {
+  if (typeof window === 'undefined' || !window.history?.replaceState) return;
+  const { pathname } = window.location;
+  window.history.replaceState(window.history.state, '', pathname);
+}
+
+export function isPasswordRecoveryPending(): boolean {
+  return passwordRecoveryPending;
+}
+
+export function clearPasswordRecovery(): void {
+  passwordRecoveryPending = false;
+}
+
+export function getRecoveryLinkError(): RecoveryLinkError | null {
+  return recoveryLinkError;
+}
+
+/**
+ * Marca o link como inválido (ex.: `type=recovery` presente, mas o Supabase não
+ * conseguiu abrir a sessão) e encerra o modo de recuperação.
+ */
+export function markRecoveryLinkInvalid(reason: RecoveryLinkError = 'invalid'): void {
+  recoveryLinkError = reason;
+  passwordRecoveryPending = false;
+}
+
+export function clearRecoveryLinkError(): void {
+  recoveryLinkError = null;
+}
+
+/** Mensagem clara para cada situação do link de recuperação. */
+export function describeRecoveryLinkError(reason: RecoveryLinkError): string {
+  return reason === 'expired'
+    ? 'Este link de redefinição expirou ou já foi usado. Informe seu e-mail abaixo e toque em "Esqueci minha senha" para receber um novo.'
+    : 'Este link de redefinição é inválido ou está incompleto. Solicite um novo link abaixo e use sempre o e-mail mais recente.';
+}
 
 /**
  * Sessão de demonstração do painel (dados fictícios, sem rede).
@@ -59,6 +143,15 @@ export function canUseAdminDemo(): boolean {
 export function getSupabaseAuthClient(): SupabaseClient {
   if (client) return client;
   const { supabaseUrl, anonKey } = assertBackendConfigured();
+  // Lido ANTES de criar o cliente: ele consome e limpa o fragmento da URL.
+  const linkError = detectRecoveryLinkErrorInUrl();
+  if (linkError) {
+    recoveryLinkError = linkError;
+    passwordRecoveryPending = false;
+    stripAuthErrorFromUrl();
+  } else if (detectRecoveryInUrl()) {
+    passwordRecoveryPending = true;
+  }
   client = createClient(supabaseUrl, anonKey, {
     auth: {
       persistSession: true,
@@ -67,6 +160,13 @@ export function getSupabaseAuthClient(): SupabaseClient {
       storageKey: 'prime-store.admin-auth',
     },
   });
+  try {
+    client.auth.onAuthStateChange?.((event) => {
+      if (event === 'PASSWORD_RECOVERY') passwordRecoveryPending = true;
+    });
+  } catch {
+    // Assinatura opcional: sem ela, a detecção pela URL continua valendo.
+  }
   return client;
 }
 
@@ -100,6 +200,12 @@ export interface AdminSession {
   pendingFactors: TotpFactor[];
   isAdmin: boolean;
   mfaSatisfied: boolean;
+  /**
+   * Conta na allowlist do perfil OPERACIONAL (e-mail + senha, sem TOTP).
+   * Decidido pelo banco (`is_operator`); a interface só escolhe a tela.
+   * Ausente = falso (fail-closed).
+   */
+  isOperator?: boolean;
   /**
    * Erro na verificação de permissões (admin-api). Diferente de `isAdmin=false`:
    * aqui NÃO sabemos se a conta está na allowlist — a checagem falhou. Deve
@@ -202,15 +308,17 @@ async function describeSession(supabase: SupabaseClient, session: Session): Prom
   // Verificação de permissões — falha NÃO é "fora da allowlist".
   let isAdmin = false;
   let mfaSatisfied = false;
+  let isOperator = false;
   let adminCheckError: string | null = null;
   try {
-    const status = await adminInvoke<{ is_admin: boolean; mfa_satisfied: boolean }>(
+    const status = await adminInvoke<{ is_admin: boolean; mfa_satisfied: boolean; is_operator?: boolean }>(
       'session',
       {},
       session.access_token,
     );
     isAdmin = status.is_admin === true;
     mfaSatisfied = status.mfa_satisfied === true;
+    isOperator = status.is_operator === true;
   } catch {
     adminCheckError =
       'Não foi possível verificar suas permissões administrativas. Verifique sua conexão e tente novamente.';
@@ -237,6 +345,7 @@ async function describeSession(supabase: SupabaseClient, session: Session): Prom
     pendingFactors: pending,
     isAdmin,
     mfaSatisfied: noVerifiedFactors ? false : mfaSatisfied,
+    isOperator,
     adminCheckError,
     factorError,
     // Fail-closed: sem certeza da listagem de fatores, não oferecemos cadastro.
@@ -293,6 +402,7 @@ export async function signInWithPassword(email: string, password: string): Promi
       password,
     });
     if (error || !data.session) return fail(translateAuthError(error?.message ?? 'Falha ao entrar.'));
+    recoveryLinkError = null;
     return { ok: true, value: await describeSession(supabase, data.session) };
   } catch (error) {
     return fail(translateAuthError(error instanceof Error ? error.message : 'Falha ao entrar.'));
@@ -313,6 +423,7 @@ export async function getCurrentSession(): Promise<Result<AdminSession | null>> 
         pendingFactors: [],
         isAdmin: true,
         mfaSatisfied: true,
+        isOperator: false,
         adminCheckError: null,
         factorError: null,
         canEnrollMore: false,
@@ -633,6 +744,7 @@ export async function signOutAdmin(): Promise<void> {
   }
   clearPendingEnrollment();
   enrollsInFlight.clear();
+  passwordRecoveryPending = false;
   try {
     await getSupabaseAuthClient().auth.signOut();
   } catch {
@@ -640,15 +752,101 @@ export async function signOutAdmin(): Promise<void> {
   }
 }
 
-/** Envia e-mail de recuperação de senha (sem revelar se a conta existe). */
+/**
+ * Envia e-mail de recuperação de senha.
+ *
+ * Proteção contra enumeração: o Supabase responde SUCESSO tanto para conta
+ * existente quanto inexistente — e só nesse caso dizemos "se a conta existir,
+ * enviamos". Qualquer erro real (rede, serviço fora, limite de envio, e-mail
+ * mal formado) vira falha explícita: a tela NUNCA diz "enviado" sem que o
+ * Supabase tenha aceitado o pedido.
+ */
 export async function requestPasswordReset(email: string): Promise<Result<true>> {
+  const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+    return fail('Informe um e-mail válido para receber o link de redefinição.');
+  }
+  let response: { error: { message?: string; status?: number; code?: string; name?: string } | null };
   try {
     const supabase = getSupabaseAuthClient();
     const redirectTo = typeof window === 'undefined' ? undefined : `${window.location.origin}/admin`;
-    await supabase.auth.resetPasswordForEmail(email.trim().toLowerCase(), { redirectTo });
+    response = (await supabase.auth.resetPasswordForEmail(normalizedEmail, { redirectTo })) as typeof response;
+  } catch (error) {
+    return fail(describeResetFailure({ message: error instanceof Error ? error.message : String(error ?? '') }));
+  }
+  if (response?.error) return fail(describeResetFailure(response.error));
+  return { ok: true, value: true };
+}
+
+/** Mensagem para quando o pedido de recuperação NÃO foi aceito. */
+function describeResetFailure(error: { message?: string; status?: number; code?: string; name?: string }): string {
+  const message = (error.message ?? '').toLowerCase();
+  const code = (error.code ?? '').toLowerCase();
+  const status = typeof error.status === 'number' ? error.status : undefined;
+  const suffix = ' Nenhum e-mail foi enviado.';
+  if (error.name === 'AuthRetryableFetchError' || status === 0 || isNetworkLikeError(message)) {
+    return `Sem comunicação com o serviço de autenticação. Verifique sua conexão e tente novamente.${suffix}`;
+  }
+  if (status === 429 || code.includes('rate_limit') || message.includes('rate limit') || message.includes('only request this after')) {
+    return `Limite de envios de e-mail atingido. Aguarde alguns minutos e tente novamente.${suffix}`;
+  }
+  if (
+    code === 'email_address_invalid'
+    || code === 'validation_failed'
+    || message.includes('invalid format')
+    || (message.includes('email address') && message.includes('invalid'))
+  ) {
+    return 'Informe um e-mail válido para receber o link de redefinição.';
+  }
+  if (status !== undefined && status >= 500) {
+    return `O serviço de e-mail está indisponível no momento. Tente novamente em alguns minutos.${suffix}`;
+  }
+  return `Não foi possível solicitar a redefinição agora. Tente novamente em alguns minutos.${suffix}`;
+}
+
+/** Tamanho mínimo exigido pelo painel para uma nova senha. */
+export const MIN_PASSWORD_LENGTH = 8;
+
+/**
+ * Define a nova senha durante a recuperação (ou troca voluntária).
+ * Usa somente a sessão do próprio usuário (`auth.updateUser`); nenhuma chave
+ * privilegiada. Não cria PIN nem fator adicional.
+ */
+export async function updatePassword(newPassword: string): Promise<Result<true>> {
+  if (isAdminDemoSession()) return fail('Indisponível no modo demonstrativo.');
+  if (typeof newPassword !== 'string' || newPassword.length < MIN_PASSWORD_LENGTH) {
+    return fail(`A nova senha precisa ter pelo menos ${MIN_PASSWORD_LENGTH} caracteres.`);
+  }
+  try {
+    const supabase = getSupabaseAuthClient();
+    const { error } = await supabase.auth.updateUser({ password: newPassword });
+    if (error) {
+      const normalized = (error.message ?? '').toLowerCase();
+      if (normalized.includes('different from the old') || normalized.includes('same password')) {
+        return fail('A nova senha precisa ser diferente da anterior.');
+      }
+      if (normalized.includes('weak') || normalized.includes('at least')) {
+        return fail('Senha fraca. Use pelo menos 8 caracteres, misturando letras e números.');
+      }
+      if (
+        (normalized.includes('session') && (normalized.includes('missing') || normalized.includes('expired') || normalized.includes('not found')))
+        || normalized.includes('jwt expired')
+        || normalized.includes('invalid jwt')
+      ) {
+        return fail('O link de redefinição expirou durante o uso. Solicite um novo link e tente de novo.');
+      }
+      if (normalized.includes('aal2') || normalized.includes('insufficient_aal')) {
+        return fail(
+          'Esta conta tem verificação em duas etapas ativa e o Supabase exige o código do autenticador para trocar a senha. '
+          + 'Entre pelo acesso administrativo completo para trocar a senha, ou peça ao responsável técnico.',
+        );
+      }
+      return fail(translateAuthError(error.message ?? 'Falha ao atualizar a senha.'));
+    }
+    passwordRecoveryPending = false;
     return { ok: true, value: true };
   } catch (error) {
-    return fail(translateAuthError(error instanceof Error ? error.message : 'Falha ao solicitar recuperação.'));
+    return fail(translateAuthError(error instanceof Error ? error.message : 'Falha ao atualizar a senha.'));
   }
 }
 

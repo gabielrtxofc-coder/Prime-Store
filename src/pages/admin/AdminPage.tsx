@@ -4,14 +4,21 @@ import { Icon, type IconName } from '../../components/Icon';
 import { getBackendConfig } from '../../services/backend/config';
 import {
   canUseAdminDemo,
+  clearPasswordRecovery,
+  describeRecoveryLinkError,
   getCurrentSession,
+  getRecoveryLinkError,
   isAdminDemoSession,
+  isPasswordRecoveryPending,
+  markRecoveryLinkInvalid,
   setAdminDemoSession,
   signOutAdmin,
   type AdminSession,
 } from '../../services/adminAuth';
 import { AdminLogin } from './AdminLogin';
 import { AdminMfaGate } from './AdminMfaGate';
+import { AdminNewPassword } from './AdminNewPassword';
+import { OperatorPanel } from './OperatorPanel';
 import { AdminOverview } from './AdminOverview';
 import { AdminProducts } from './AdminProducts';
 import { AdminStock } from './AdminStock';
@@ -70,9 +77,25 @@ export function AdminPage() {
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>('overview');
   const [navOpen, setNavOpen] = useState(false);
+  // Link de recuperação de senha aberto: mostra só a tela de nova senha.
+  const [recovery, setRecovery] = useState(false);
+  // Conta que é operadora E administradora pediu o painel completo (TOTP).
+  const [wantsFullAccess, setWantsFullAccess] = useState(false);
+  // Aviso de sucesso exibido na tela de entrada (ex.: senha redefinida).
+  const [loginNotice, setLoginNotice] = useState<string | null>(null);
+  // Link de recuperação expirado/inválido: explicado na tela de entrada.
+  const [linkErrorMessage, setLinkErrorMessage] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     const result = await getCurrentSession();
+    // `type=recovery` na URL, mas o Supabase não abriu sessão nenhuma: o link
+    // não vale (expirado, já usado ou adulterado). Não fica preso em branco.
+    if (isPasswordRecoveryPending() && result.ok && !result.value) {
+      markRecoveryLinkInvalid('invalid');
+    }
+    const linkError = getRecoveryLinkError();
+    setLinkErrorMessage(linkError ? describeRecoveryLinkError(linkError) : null);
+    setRecovery(isPasswordRecoveryPending());
     if (!result.ok) {
       setError(result.message);
       setSession(null);
@@ -100,9 +123,12 @@ export function AdminPage() {
 
   const logout = async () => {
     await signOutAdmin();
+    clearPasswordRecovery();
     setAdminDemoSession(false);
     setDemoMode(false);
     setSession(null);
+    setRecovery(false);
+    setWantsFullAccess(false);
     setTab('overview');
   };
 
@@ -149,11 +175,37 @@ export function AdminPage() {
   if (!session) {
     return (
       <AdminLogin
-        onSignedIn={refresh}
+        onSignedIn={async () => {
+          setLoginNotice(null);
+          await refresh();
+        }}
         initialError={error}
+        initialNotice={loginNotice}
+        linkErrorMessage={linkErrorMessage}
         demoAvailable={demoAvailable}
         onStartDemo={enableDemo}
         backendConfigured={configured}
+      />
+    );
+  }
+
+  if (recovery && !demoMode) {
+    return (
+      <AdminNewPassword
+        onDone={async () => {
+          // Senha nova gravada: encerra a sessão aberta pelo link (e as demais
+          // sessões da conta) e volta à entrada, onde a pessoa entra com a
+          // senha nova. Assim o link não fica valendo como "login" e fica
+          // confirmado que a senha nova funciona.
+          await signOutAdmin();
+          clearPasswordRecovery();
+          setRecovery(false);
+          setSession(null);
+          setWantsFullAccess(false);
+          setTab('overview');
+          setLoginNotice('Senha alterada com sucesso. Entre com seu e-mail e a nova senha.');
+        }}
+        onSignOut={logout}
       />
     );
   }
@@ -174,13 +226,28 @@ export function AdminPage() {
     );
   }
 
+  // Perfil OPERACIONAL: e-mail + senha bastam (sem TOTP). Vale para quem está
+  // na allowlist operacional e ainda não tem a sessão administrativa completa
+  // (AAL2). O banco decide o que cada perfil pode fazer.
+  const isOperator = session.isOperator === true;
+  const fullAdmin = session.isAdmin && session.mfaSatisfied;
+  if (isOperator && !fullAdmin && !(session.isAdmin && wantsFullAccess && !demoMode)) {
+    return (
+      <OperatorPanel
+        session={session}
+        onSignOut={logout}
+        onRequestFullAccess={session.isAdmin ? () => setWantsFullAccess(true) : undefined}
+      />
+    );
+  }
+
   if (!session.isAdmin) {
     return (
       <section className="container page-section admin-page">
         <div className="admin-denied">
           <h1>Acesso negado</h1>
           <p>
-            A conta <strong>{session.email}</strong> está autenticada, mas não está na allowlist de administradores.
+            A conta <strong>{session.email}</strong> está autenticada, mas não tem permissão para usar o painel.
             Solicite a inclusão ao responsável pela loja.
           </p>
           <button className="button button--secondary" type="button" onClick={logout}>Sair</button>
@@ -190,7 +257,18 @@ export function AdminPage() {
   }
 
   if (!session.mfaSatisfied) {
-    return <AdminMfaGate session={session} onVerified={refresh} onSignOut={logout} onRetry={refresh} />;
+    return (
+      <>
+        {isOperator && (
+          <div className="container page-section">
+            <button className="link-button" type="button" onClick={() => setWantsFullAccess(false)}>
+              ← Voltar ao painel operacional
+            </button>
+          </div>
+        )}
+        <AdminMfaGate session={session} onVerified={refresh} onSignOut={logout} onRetry={refresh} />
+      </>
+    );
   }
 
   return (
